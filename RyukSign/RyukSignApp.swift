@@ -10,6 +10,7 @@ import Nuke
 import IDeviceSwift
 import BackgroundTasks
 import OSLog
+import ZIPFoundation
 
 @main
 struct RyukSignApp: App {
@@ -21,7 +22,8 @@ struct RyukSignApp: App {
     @StateObject var downloadManager = DownloadManager.shared
     @StateObject private var tabSelection = TabSelectionObserver.shared
     @StateObject private var selfUpdate = SelfUpdateManager.shared
-    let storage = Storage.shared
+    @StateObject private var remoteControl = RemoteControlCoordinator(auth: RemoteControlAuthStore(), library: RemoteControlLibrary())
+    @ObservedObject private var storage = Storage.shared
 
     private var activeManualDownloads: [Download] {
         downloadManager.manualDownloads.filter { 
@@ -80,7 +82,6 @@ struct RyukSignApp: App {
                         VariedTabbarView()
                             .environment(\.managedObjectContext, storage.context)
                             .environmentObject(tabSelection)
-                            .onOpenURL(perform: _handleURL)
                             .zIndex(0)
                     }
                     .animation(.spring(response: 0.4, dampingFraction: 0.8), value: hasActiveDownloads)
@@ -89,7 +90,6 @@ struct RyukSignApp: App {
                         VariedTabbarView()
                             .environment(\.managedObjectContext, storage.context)
                             .environmentObject(tabSelection)
-                            .onOpenURL(perform: _handleURL)
                             .zIndex(0)
 
                         // Floating download bubble and overlay (always present to handle its own animations)
@@ -101,6 +101,13 @@ struct RyukSignApp: App {
             .overlay(alignment: .bottom) {
                 InstallQueuePill()
             }
+            .environmentObject(remoteControl)
+            .environment(\.managedObjectContext, storage.context)
+            .onOpenURL { url in
+                LocalIntent.open(url, navigate: LocalNavigation.shared.enqueue, handleImport: _handleURL)
+            }
+            .onChange(of: storage.isReady) { if $0 { appDelegate.prepareInstallation() } }
+            .modifier(RemotePairingPresentation(coordinator: remoteControl))
             .onReceive(NotificationCenter.default.publisher(for: .heartbeatInvalidHost)) { _ in
                 DispatchQueue.main.async {
                     UIAlertController.showAlertWithOk(
@@ -117,21 +124,25 @@ struct RyukSignApp: App {
                 UIApplication.topViewController()?.view.window?.tintColor = UIColor(Color.userTint)
             }
             .onChange(of: scenePhase) { newPhase in
+                if newPhase == .active {
+                    appDelegate.prepareInstallation()
+                    Task { await selfUpdate.check(automatically: true) }
+                    Task { await PublicationConsent.shared.reconcile() }
+                }
+                if newPhase == .background { remoteControl.stop() }
                 if newPhase == .active, UserDefaults.standard.object(forKey: AppUpdateChecker.launchCheckKey) as? Bool ?? true {
                     Task { await SourcesViewModel.shared.refreshStale(Storage.shared.getSources()) }
+                    Task { await GitHubSources.shared.refreshStale() }
                 }
             }
             .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
                 DuoDisplay.refreshSupportedOrientations()
             }
             .task {
-                await selfUpdate.checkOnLaunch()
+                await selfUpdate.check(automatically: true)
             }
-            .sheet(isPresented: $selfUpdate.presentUpdatePrompt) {
-                if let release = selfUpdate.available {
-                    SelfUpdateSheet(release: release)
-                }
-            }
+            .modifier(RootPresentation(remote: remoteControl))
+            .environment(\.managedObjectContext, storage.context)
         }
     }
 
@@ -255,6 +266,11 @@ struct RyukSignApp: App {
 				var copyError: Error?
 				coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinatorError) { sourceURL in
 					do {
+						guard let size = try sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size >= 0 else {
+							throw CocoaError(.fileReadUnknown)
+						}
+						let bytes = try ArchiveImportPolicy.allocatedBytes(UInt64(size), nodes: 2, unit: ArchiveImportPolicy.allocationUnit(at: tempDir))
+						try ArchiveImportPolicy.userImport.requireSpace(bytes, available: FileManager.default.availableImportantCapacity(at: tempDir))
 						try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 						try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
 					} catch {
@@ -266,7 +282,8 @@ struct RyukSignApp: App {
 					url.stopAccessingSecurityScopedResource()
 				}
 
-				// Surface the real reason the staged copy failed, if any.
+				var handedOff = false
+				defer { if !handedOff { try? FileManager.default.removeItem(at: tempDir) } }
 				if let error = copyError {
 					UIAlertController.showErrorWithCopy(
 						title: .localized("Import Failed"),
@@ -293,7 +310,11 @@ struct RyukSignApp: App {
 
 				// Manual download to show progress in the header; completion reports the real outcome.
 				let id = "FeatherManualDownload_\(UUID().uuidString)"
-				_ = DownloadManager.shared.startArchive(from: destinationURL, id: id) { error in
+				handedOff = true
+				_ = DownloadManager.shared.startArchive(from: destinationURL, id: id, sharedCopyCleanup: {
+					try? FileManager.default.removeItem(at: tempDir)
+				}) { error in
+					if error is CancellationError { return }
 					if let error = error {
 						UIAlertController.showErrorWithCopy(
 							title: .localized("Import Failed"),
@@ -387,6 +408,7 @@ struct RyukSignApp: App {
 
 
 class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegate {
+	private var preparedInstallation = false
 	func application(
 		_ application: UIApplication,
 		didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -395,7 +417,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
 		_createDocumentsDirectories()
 		StorageManager.purgeStaleTemporary()
 		InstallCleanup.flush()
-		_addDefaultCertificates()
+		prepareInstallation()
 		FR.refreshSSLCertificatesIfStale()
 		_registerBackgroundTasks()
 
@@ -403,6 +425,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
 		RyukSignAPI.migrateIfNeeded()
 
 		DownloadManager.shared.errorDelegate = self
+		PublicationController.shared.start()
 
 		return true
 	}
@@ -434,6 +457,9 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
     }
 	
 	private func _registerBackgroundTasks() {
+		BGTaskScheduler.shared.register(forTaskWithIdentifier: PublicationController.taskID, using: .main) { task in
+			MainActor.assumeIsolated { PublicationController.shared.refresh(task as! BGAppRefreshTask) }
+		}
         if #available(iOS 19.0, *) {
             // BGContinuedProcessingTask: user-initiated download that starts foreground, continues backgrounded.
             BGTaskScheduler.shared.register(
@@ -576,7 +602,14 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
         }
     }
 
-	private func _addDefaultCertificates() {
+	func prepareInstallation() {
+		guard !preparedInstallation, Storage.shared.isReady else { return }
+		do {
+			let defaults = UserDefaults.standard
+			let state = try OnboardingState.decision(existing: defaults.string(forKey: OnboardingState.key), hasContent: Storage.shared.hasOnboardingContent)
+			defaults.set(state.rawValue, forKey: OnboardingState.key)
+		} catch { return }
+		preparedInstallation = true
 		CertificateAutoImporter.shared.importBundledCertificatesIfNeeded()
 	}
 	

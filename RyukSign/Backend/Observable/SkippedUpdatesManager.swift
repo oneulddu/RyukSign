@@ -18,12 +18,17 @@ final class SkippedUpdatesManager: ObservableObject {
 	@Published private(set) var bundleIDs: Set<String>
 
 	private init() {
-		bundleIDs = Self.persisted
+		bundleIDs = (try? Self.persistedIDs()) ?? []
 	}
 
 	/// Snapshot from UserDefaults — safe off the main thread.
-	static var persisted: Set<String> {
-		Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [])
+	static func persistedIDs() throws -> Set<String> {
+		guard let value = UserDefaults.standard.object(forKey:defaultsKey) else { return [] }
+		guard let ids = value as? [String] else { throw CocoaError(.fileReadCorruptFile) }
+		return Set(ids)
+	}
+	@MainActor func reloadPreferences() {
+		bundleIDs = (try? Self.persistedIDs()) ?? []
 	}
 
 	var sortedBundleIDs: [String] {

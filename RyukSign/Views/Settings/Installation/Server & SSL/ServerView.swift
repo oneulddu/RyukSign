@@ -53,7 +53,7 @@ struct ServerView: View {
 	@AppStorage("Feather.serverMethod") private var _serverMethod: Int = 0
 	@AppStorage(LocalCertificate.enabledKey) private var _useLocalCertificate: Bool = false
 	@AppStorage(AppInstaller.detectsRejectionKey) private var _detectsRejection: Bool = true
-	@State private var _isTrusted = false
+	@StateObject private var _trust = OnDeviceTrust()
 	private let _serverMethods: [String] = [.localized("Fully Local"), .localized("Semi Local")]
 	
 	// MARK: Body
@@ -79,7 +79,7 @@ struct ServerView: View {
 				Text(.localized("Shows an error when iOS rejects an app, like an update signed with a different certificate. Turn it off if installs that worked show as failed."))
 			}
 		}
-		.task(id: _useLocalCertificate) { _refreshTrust() }
+		.task(id: _useLocalCertificate && _serverMethod == 0) { _refreshTrust() }
 		.onChange(of: _scenePhase) { phase in
 			if phase == .active { _refreshTrust() }
 		}
@@ -97,16 +97,10 @@ private extension ServerView {
 
 			if _useLocalCertificate {
 				LabeledContent(.localized("Status")) {
-					Text(_isTrusted ? .localized("Trusted") : .localized("Not Trusted"))
-						.foregroundStyle(_isTrusted ? .green : .orange)
+					Text(_trust.trusted ? .localized("Trusted") : .localized("Not Trusted"))
+						.foregroundStyle(_trust.trusted ? .green : .orange)
 				}
-				Button(.localized("Install Profile"), systemImage: "arrow.down.doc") {
-					do {
-						try LocalCertificateProfileServer.open()
-					} catch {
-						UIAlertController.showAlertWithOk(title: .localized("Certificate"), message: error.localizedDescription)
-					}
-				}
+				NavigationLink("On-Device CA Guide") { LocalCertificateGuideView() }
 			} else {
 				Button(.localized("Update SSL Certificates"), systemImage: "arrow.down.doc") {
 					FR.downloadSSLCertificates { success in
@@ -129,8 +123,6 @@ private extension ServerView {
 	}
 
 	func _refreshTrust() {
-		guard _useLocalCertificate else { return }
-		try? LocalCertificate.prepare()
-		_isTrusted = LocalCertificate.isTrusted
+		_trust.check(method: _serverMethod, enabled: _useLocalCertificate)
 	}
 }

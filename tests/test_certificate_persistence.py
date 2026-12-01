@@ -6,7 +6,10 @@ import xml.etree.ElementTree as ET
 
 root = Path(__file__).resolve().parents[1]
 model_path = root / "RyukSign/Backend/Storage/Feather.xcdatamodeld"
-model = ET.parse(model_path / "Feather.xcdatamodel/contents").getroot()
+import plistlib
+current_model = plistlib.loads((model_path / ".xccurrentversion").read_bytes())["_XCCurrentVersionName"]
+contents_file = next((model_path / current_model).glob("[Cc]ontents"))
+model = ET.parse(contents_file).getroot()
 types = {"String": "String?", "Date": "Date?", "URI": "URL?", "Boolean": "Bool", "Integer 32": "Int32"}
 classes = []
 for entity in model.findall("entity"):
@@ -23,8 +26,10 @@ for entity in model.findall("entity"):
 storage = (root / "RyukSign/Backend/Storage/Storage.swift").read_text()
 storage = storage.replace("NSPersistentContainer(name: _name)", "makeContainer()").replace("UserDefaults.standard", "testDefaults")
 certificate = (root / "RyukSign/Backend/Storage/Storage+Certificate.swift").read_text()
-certificate = certificate.replace("import UIKit.UIImpactFeedbackGenerator", "").replace("import Zsign\n", "")
-certificate = certificate[:certificate.index("\n\tfunc revokagedCertificate")] + "\n}"
+certificate = certificate.replace("import UIKit.UIImpactFeedbackGenerator", "").replace("import Zsign\n", "").replace("UserDefaults.standard", "testDefaults")
+rev_start = certificate.index("\n\tfunc revokagedCertificate")
+all_start = certificate.index("\n\tfunc getAllCertificates")
+certificate = certificate[:rev_start] + certificate[all_start:]
 handler = (root / "RyukSign/Utilities/Handlers/CertificateFileHandler.swift").read_text()
 auto = (root / "RyukSign/Utilities/CertificateAutoImporter.swift").read_text()
 update = auto[auto.index("\tprivate func updateCertificate("):auto.index("\n// SHA256 extension")]

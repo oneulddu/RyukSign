@@ -88,6 +88,7 @@ final class Storage: ObservableObject {
 		do {
 			try context.performAndWait {
 				try _migrateSortIndexIfNeeded()
+				try _migrateCertificateSortIndexIfNeeded()
 			}
 			isReady = true
 		} catch {
@@ -113,6 +114,41 @@ final class Storage: ObservableObject {
 		do {
 			let apps = try context.fetch(importedRequest)
 			for (index, app) in apps.enumerated() { app.sortIndex = Int32(index) }
+		}
+
+		if context.hasChanges { try context.save() }
+		UserDefaults.standard.set(true, forKey: key)
+	}
+
+	// Backfills CertificatePair.sortIndex from the legacy date-desc order and resolves legacy index selections to UUIDs first.
+	private func _migrateCertificateSortIndexIfNeeded() throws {
+		let key = "feather.certSortIndexMigrated"
+		guard !UserDefaults.standard.bool(forKey: key) else { return }
+
+		let certRequest: NSFetchRequest<CertificatePair> = CertificatePair.fetchRequest()
+		certRequest.sortDescriptors = [
+			NSSortDescriptor(keyPath: \CertificatePair.date, ascending: false),
+			NSSortDescriptor(keyPath: \CertificatePair.uuid, ascending: true)
+		]
+		let certs = try context.fetch(certRequest)
+
+		if UserDefaults.standard.string(forKey: Storage.selectedCertUUIDKey) == nil {
+			let selectedIdx = UserDefaults.standard.integer(forKey: Storage.selectedCertIndexKey)
+			if certs.indices.contains(selectedIdx), let uuid = certs[selectedIdx].uuid {
+				UserDefaults.standard.set(uuid, forKey: Storage.selectedCertUUIDKey)
+			}
+		}
+
+		if UserDefaults.standard.string(forKey: Storage.selfUpdateCertUUIDKey) == nil,
+		   UserDefaults.standard.object(forKey: Storage.selfUpdateCertIndexKey) != nil {
+			let selfUpdateIdx = UserDefaults.standard.integer(forKey: Storage.selfUpdateCertIndexKey)
+			if selfUpdateIdx >= 0, certs.indices.contains(selfUpdateIdx), let uuid = certs[selfUpdateIdx].uuid {
+				UserDefaults.standard.set(uuid, forKey: Storage.selfUpdateCertUUIDKey)
+			}
+		}
+
+		for (index, cert) in certs.enumerated() {
+			cert.sortIndex = Int32(index)
 		}
 
 		if context.hasChanges { try context.save() }

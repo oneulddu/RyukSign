@@ -1,8 +1,12 @@
 import Foundation
+#if canImport(zlib)
 import zlib
+#else
+import CZlib
+#endif
 
 extension Data {
-    static func inflateImport(size: UInt64, expectedSize: UInt64, bufferSize: Int,
+    static func inflateImport(size: UInt64, expectedSize: UInt64?, bufferSize: Int,
                               skipCRC32: Bool, provider: Provider, consumer: Consumer) throws -> CRC32 {
         guard bufferSize > 0, bufferSize <= Int(UInt32.max), size <= UInt64(Int64.max) else {
             throw Archive.ArchiveError.invalidEntrySize
@@ -37,12 +41,12 @@ extension Data {
                         throw CocoaError(.fileReadCorruptFile)
                     }
                     output.count = bufferSize - Int(stream.avail_out)
-                    guard UInt64(output.count) <= expectedSize - produced else { throw Archive.ArchiveError.invalidEntrySize }
+                    guard UInt64(output.count) <= (expectedSize ?? UInt64.max) - produced else { throw Archive.ArchiveError.invalidEntrySize }
                     produced += UInt64(output.count)
                     if !skipCRC32 { checksum = output.crc32(checksum: checksum) }
                     if !output.isEmpty { try consumer(output) }
                     if result == Z_STREAM_END {
-                        guard stream.avail_in == 0, position == size, produced == expectedSize else {
+                        guard stream.avail_in == 0, position == size, expectedSize == nil || produced == expectedSize else {
                             throw CocoaError(.fileReadCorruptFile)
                         }
                         ended = true

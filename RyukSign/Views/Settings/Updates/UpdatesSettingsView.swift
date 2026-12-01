@@ -6,18 +6,23 @@
 //
 
 import SwiftUI
+import CoreData
 import NimbleViews
 import UIKit
 
 struct UpdatesSettingsView: View {
 	@ObservedObject private var _manager = SelfUpdateManager.shared
 	@AppStorage("Feather.selfUpdateAutoCheck") private var _autoCheck: Bool = true
-	@AppStorage("Feather.selfUpdateCertIndex") private var _certIndex: Int = -1
+	@AppStorage(Storage.selfUpdateCertUUIDKey) private var _certUUID: String = ""
 	@AppStorage("Feather.selfUpdateMethod") private var _method: Int = 0
 
 	@State private var _selected: SelfUpdateRelease?
 
-	private let _certificates = Storage.shared.getAllCertificates()
+	@FetchRequest(
+		entity: CertificatePair.entity(),
+		sortDescriptors: CertificatePair.sortDescriptors,
+		animation: .snappy
+	) private var _certificates: FetchedResults<CertificatePair>
 
 	var body: some View {
 		NBList(.localized("Updates")) {
@@ -85,15 +90,21 @@ struct UpdatesSettingsView: View {
 		Group {
 			NBSection(.localized("Options")) {
 				Toggle(.localized("Automatic Update Checks"), isOn: $_autoCheck)
+				PublicationToggle(.updates)
 				Picker(.localized("Install Method"), selection: $_method) {
 					Text(.localized("Server")).tag(0)
 					Text(.localized("IDevice")).tag(1)
 				}
-				Picker(.localized("Signing Certificate"), selection: $_certIndex) {
-					Text(.localized("Selected Certificate")).tag(-1)
-					ForEach(Array(_certificates.enumerated()), id: \.offset) { index, cert in
-						Text(_certName(cert)).tag(index)
+				Picker(.localized("Signing Certificate"), selection: $_certUUID) {
+					Text(.localized("Selected Certificate")).tag("")
+					ForEach(_certificates, id: \.uuid) { cert in
+						if let uuid = cert.uuid {
+							Text(_certName(cert)).tag(uuid)
+						}
 					}
+				}
+				.onChange(of: _certUUID) { newValue in
+					Storage.shared.setSelfUpdateCertificate(uuid: newValue.isEmpty ? nil : newValue)
 				}
 			} footer: {
 				VStack(alignment: .leading, spacing: 6) {

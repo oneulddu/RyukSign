@@ -12,6 +12,7 @@ import NimbleViews
 // MARK: - View
 struct TabBarSettingsView: View {
 	@ObservedObject private var _prefs = TabBarPreferences.shared
+	@State private var _isResetConfirmationPresented = false
 
 	var body: some View {
 		NBList(.localized("Tab Bar"), type: .list) {
@@ -38,6 +39,33 @@ struct TabBarSettingsView: View {
 			} footer: {
 				Text(.localized("Hold a tab and drag to reorder. Settings can't be hidden."))
 			}
+
+			NBSection(.localized("Appearance")) {
+				Toggle(isOn: $_prefs.usesFilledSymbols) {
+					Label(.localized("Filled Icons"), systemImage: _prefs.usesFilledSymbols ? "square.fill.on.square.fill" : "square.on.square")
+				}
+			} footer: {
+				Text(.localized("Show tab bar icons filled or as outlines."))
+			}
+
+			Section {
+				Button(.localized("Reset to Defaults"), systemImage: "arrow.counterclockwise", role: .destructive) {
+					_isResetConfirmationPresented = true
+				}
+				.disabled(_prefs.isDefault)
+			} footer: {
+				Text(.localized("Shows every tab in its original order, opens Library on launch and uses filled icons."))
+			}
+		}
+		.confirmationDialog(
+			.localized("Reset Tab Bar?"),
+			isPresented: $_isResetConfirmationPresented,
+			titleVisibility: .visible
+		) {
+			Button(.localized("Reset to Defaults"), role: .destructive) {
+				withAnimation { _prefs.resetToDefaults() }
+			}
+			Button(.localized("Cancel"), role: .cancel) {}
 		}
 	}
 

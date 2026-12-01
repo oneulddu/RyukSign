@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import CoreData
 import NimbleViews
 import NimbleExtensions
 
@@ -23,7 +24,7 @@ struct BatchSignView: View {
 	// MARK: Fetch
 	@FetchRequest(
 		entity: CertificatePair.entity(),
-		sortDescriptors: [NSSortDescriptor(keyPath: \CertificatePair.date, ascending: false)],
+		sortDescriptors: CertificatePair.sortDescriptors,
 		animation: .snappy
 	) private var _certificates: FetchedResults<CertificatePair>
 
@@ -33,7 +34,7 @@ struct BatchSignView: View {
 	init(apps: [AppInfoPresentable], mode: BatchJobRunner.Mode) {
 		self.apps = apps
 		self.mode = mode
-		__selectedCertificate = State(initialValue: UserDefaults.standard.integer(forKey: "feather.selectedCert"))
+		__selectedCertificate = State(initialValue: Storage.shared.selectedCertificateIndex())
 
 		if mode == .install {
 			__runner = State(initialValue: BatchJobRunner(
@@ -69,17 +70,19 @@ struct BatchSignView: View {
 						.listRowSeparator(.hidden)
 				}
 
-				NBSection(.localized("Signing")) {
-					if let cert = _selectedCert() {
-						NavigationLink {
-							CertificatesView(selectedCert: $_selectedCertificate)
-						} label: {
-							CertificatesCellView(cert: cert)
+				if _needsCertificate {
+					NBSection(.localized("Signing")) {
+						if let cert = _selectedCert() {
+							NavigationLink {
+								CertificatesView(selectedCert: $_selectedCertificate)
+							} label: {
+								CertificatesCellView(cert: cert)
+							}
+						} else {
+							Text(.localized("No Certificate"))
+								.font(.footnote)
+								.foregroundColor(.disabled())
 						}
-					} else {
-						Text(.localized("No Certificate"))
-							.font(.footnote)
-							.foregroundColor(.disabled())
 					}
 				}
 
@@ -163,12 +166,13 @@ struct BatchSignView: View {
 			_appLabel(for: app)
 		} else {
 			NavigationLink {
+				let certificate = _usesCertificate(for: app) ? _selectedCert() : nil
 				BatchAppOptionsView(
 					app: app,
-					identifierSuggestion: _provisioningIdentifier(),
+					identifierSuggestion: certificate.flatMap(_provisioningIdentifier),
 					options: _binding(for: app),
 					appIcon: _icon(for: app),
-					certificate: _selectedCert(),
+					certificate: certificate,
 					onReset: { _reset(app) }
 				)
 			} label: {
@@ -255,6 +259,14 @@ struct BatchSignView: View {
 		_skipsSigning ? apps.filter { !$0.isSigned } : apps
 	}
 
+	private var _needsCertificate: Bool {
+		mode.signs && _appsToSign.contains(where: _usesCertificate(for:))
+	}
+
+	private func _usesCertificate(for app: AppInfoPresentable) -> Bool {
+		(app.uuid.flatMap { _overrides[$0]?.signingOption } ?? _options.signingOption) == .default
+	}
+
 	private func _isPassthrough(_ app: AppInfoPresentable) -> Bool {
 		_skipsSigning && app.isSigned
 	}
@@ -277,9 +289,8 @@ struct BatchSignView: View {
 		return options.resolved(for: app)
 	}
 
-	private func _provisioningIdentifier() -> String? {
+	private func _provisioningIdentifier(_ cert: CertificatePair) -> String? {
 		guard
-			let cert = _selectedCert(),
 			let decoded = Storage.shared.getProvisionFileDecoded(for: cert),
 			let appId = decoded.Entitlements?["application-identifier"]?.value as? String
 		else {
@@ -375,17 +386,6 @@ struct BatchSignView: View {
 	}
 
 	private func _start() {
-		guard
-			_appsToSign.isEmpty || _selectedCert() != nil || _options.signingOption != .default
-		else {
-			UIAlertController.showAlertWithOk(
-				title: .localized("No Certificate"),
-				message: .localized("Please go to settings and import a valid certificate"),
-				isCancel: true
-			)
-			return
-		}
-
 		NBHaptic.tap()
 		_runner = BatchJobRunner(
 			apps: apps,
@@ -393,7 +393,7 @@ struct BatchSignView: View {
 			options: _options,
 			overrides: _overrides,
 			icons: _icons,
-			certificate: _selectedCert(),
+			certificate: _needsCertificate ? _selectedCert() : nil,
 			resignsSigned: !_skipsSigning
 		)
 	}

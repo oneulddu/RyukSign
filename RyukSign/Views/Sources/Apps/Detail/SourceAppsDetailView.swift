@@ -65,23 +65,7 @@ struct SourceAppsDetailView: View {
 
 							if let bundleId = app.id {
 								Button {
-									AppStoreHelper.openAppStore(for: bundleId) { result in
-										if case .failure(let error) = result {
-											DispatchQueue.main.async {
-												let alert = UIAlertController(
-													title: "App Store Error",
-													message: error.localizedDescription,
-													preferredStyle: .alert
-												)
-												alert.addAction(UIAlertAction(title: "OK", style: .default))
-
-												if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-												   let viewController = windowScene.windows.first?.rootViewController {
-													viewController.present(alert, animated: true)
-												}
-											}
-										}
-									}
+									AppStoreHelper.openAppStore(for: bundleId)
 								} label: {
 									ViewThatFits(in: .horizontal) {
 										HStack(spacing: 4) {
@@ -203,23 +187,7 @@ struct SourceAppsDetailView: View {
 
 						if let bundleId = app.id {
 							Button {
-								AppStoreHelper.openAppStore(for: bundleId) { result in
-									if case .failure(let error) = result {
-										DispatchQueue.main.async {
-											let alert = UIAlertController(
-												title: "App Store Error",
-												message: error.localizedDescription,
-												preferredStyle: .alert
-											)
-											alert.addAction(UIAlertAction(title: "OK", style: .default))
-
-											if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-											   let viewController = windowScene.windows.first?.rootViewController {
-												viewController.present(alert, animated: true)
-											}
-										}
-									}
-								}
+								AppStoreHelper.openAppStore(for: bundleId)
 							} label: {
 								HStack {
 									Image(systemName: "bag")

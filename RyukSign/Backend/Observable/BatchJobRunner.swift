@@ -187,11 +187,9 @@ final class BatchJobRunner: ObservableObject {
 			let options = _overrides[items[index].id] ?? _options.resolved(for: app)
 			let icon = _icons[items[index].id]
 
-			let result = await withCheckedContinuation { (continuation: CheckedContinuation<Result<Signed, Error>, Never>) in
-				FR.signPackageFile(app, using: options, icon: icon, certificate: _certificate) { result in
-					continuation.resume(returning: result)
-				}
-			}
+			let result = await FR.signPackageFile(app, using: options, icon: icon, certificate: _certificate,
+												  isCancelled: { self._cancelled })
+			guard !_cancelled else { return }
 
 			switch result {
 			case .success(let signed):

@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import CoreData
 import NimbleViews
 import UIKit
 import Darwin
@@ -13,18 +14,23 @@ import IDeviceSwift
 
 // MARK: - View
 struct SettingsView: View {
-    @AppStorage("feather.selectedCert") private var _storedSelectedCert: Int = 0
+    @AppStorage(Storage.selectedCertIndexKey) private var _storedSelectedCert: Int = 0
+    @AppStorage(Storage.selectedCertUUIDKey) private var _storedSelectedCertUUID: String = ""
     @State private var _currentIcon: String? = UIApplication.shared.alternateIconName
     @ObservedObject private var _selfUpdate = SelfUpdateManager.shared
 
     // MARK: Fetch
     @FetchRequest(
         entity: CertificatePair.entity(),
-        sortDescriptors: [NSSortDescriptor(keyPath: \CertificatePair.date, ascending: false)],
+        sortDescriptors: CertificatePair.sortDescriptors,
         animation: .snappy
     ) private var _certificates: FetchedResults<CertificatePair>
 
     private var selectedCertificate: CertificatePair? {
+        if !_storedSelectedCertUUID.isEmpty,
+           let match = _certificates.first(where: { $0.uuid == _storedSelectedCertUUID }) {
+            return match
+        }
         guard
             _storedSelectedCert >= 0,
             _storedSelectedCert < _certificates.count
@@ -60,8 +66,14 @@ struct SettingsView: View {
 					NavigationLink(destination: SourcesSettingsView()) {
 						Label(.localized("Sources"), systemImage: "globe.desk")
 					}
+					NavigationLink(destination: AppStoreCatalogView()) {
+						Label(.localized("App Store Catalog"), systemImage: "bag")
+					}
 					NavigationLink(destination: DownloadsSettingsView()) {
 						Label(.localized("Downloads"), systemImage: "arrow.down.circle")
+					}
+					NavigationLink(destination: RepositoryAccessView()) {
+						Label("Repository Access", systemImage: "key")
 					}
 					NavigationLink(destination: UpdatesSettingsView()) {
 						HStack {
@@ -170,6 +182,9 @@ extension SettingsView {
             }
             NavigationLink(destination: WebManagerView()) {
                 Label(.localized("Web Manager"), systemImage: "externaldrive.badge.wifi")
+            }
+            NavigationLink(destination: RemoteControlSettingsView()) {
+                Label("Remote CLI", systemImage: "terminal")
             }
             Menu {
                 Button(.localized("Open Documents"), systemImage: "folder") {

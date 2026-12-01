@@ -134,23 +134,7 @@ extension SourceAppsTableRepresentableView.Coordinator {
                         title: .localized("View on App Store"),
                         image: UIImage(systemName: "bag")
                     ) { _ in
-                        AppStoreHelper.openAppStore(for: bundleId) { result in
-                            if case .failure(let error) = result {
-                                DispatchQueue.main.async {
-                                    let alert = UIAlertController(
-                                        title: "App Store Error",
-                                        message: error.localizedDescription,
-                                        preferredStyle: .alert
-                                    )
-                                    alert.addAction(UIAlertAction(title: "OK", style: .default))
-
-                                    if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-                                       let viewController = windowScene.windows.first?.rootViewController {
-                                        viewController.present(alert, animated: true)
-                                    }
-                                }
-                            }
-                        }
+                        AppStoreHelper.openAppStore(for: bundleId)
                     }
                     actions.append(appStoreAction)
                 }

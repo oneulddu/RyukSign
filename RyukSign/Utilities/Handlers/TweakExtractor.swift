@@ -122,6 +122,7 @@ enum TweakExtractor {
 						to: destination,
 						bufferSize: AppFileHandler.extractionBufferSize,
 						useZlib: true,
+						policy: .userImport,
 						progress: progress
 					)
 					continuation.resume()

@@ -347,8 +347,7 @@ struct UpdatePickerView: View {
 				}
 			} else {
 				UpdateCapsuleButton {
-					DownloadManager.shared.startDownload(for: candidate.app)
-					_dismiss()
+					if _checker.startUpdate(candidate) { _dismiss() }
 				}
 			}
 		}

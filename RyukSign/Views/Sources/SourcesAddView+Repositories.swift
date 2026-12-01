@@ -71,19 +71,19 @@ extension SourcesAddView {
 
 		Task {
 			let fetched = await FR.fetchRepositories(from: ryukRepos)
-			let dict = Dictionary(fetched, uniquingKeysWith: { first, _ in first })
-
 			await MainActor.run {
+				let dict = Dictionary(fetched.filter(\.isCurrent).map { ($0.url, $0.data) }, uniquingKeysWith: { first, _ in first })
 				if dict.isEmpty {
 					_isAddingRyukRepos = false
 					Toast.error("Failed to fetch repository data. Please check your connection and try again.", duration: .sticky)
 				} else {
-					Storage.shared.addSources(repos: dict) { _ in
+					_isAddingRyukRepos = false
+					do {
+						try Storage.shared.addSources(repos: dict)
 						Toast.success("Successfully added \(dict.count) Ryuk repositories")
-						_isAddingRyukRepos = false
 						_refreshFilteredRecommendedSourcesData()
 						dismiss()
-					}
+					} catch { Toast.error(error.localizedDescription, duration: .sticky) }
 				}
 			}
 		}
@@ -92,39 +92,39 @@ extension SourcesAddView {
 	func _fetchRecommendedRepositories() async {
 		let fetched = await FR.fetchRepositories(from: recommendedSources)
 		await MainActor.run {
-			recommendedSourcesData = fetched
+			recommendedSourcesData = fetched.filter(\.isCurrent)
 			_refreshFilteredRecommendedSourcesData()
 		}
 	}
 
 	func _fetchImportedRepositories(
 		_ code: String?,
-		competion: @escaping (Bool, Int) -> Void
+		completion: @escaping (Result<Int, Error>) -> Void
 	) {
 		guard let code else {
-			competion(false, 0)
+			completion(.success(0))
 			return
 		}
 
 		let handler = ASDeobfuscator(with: code)
 		let repoUrls = handler.decode().compactMap { URL(string: $0) }
+		do { try repoUrls.forEach(RepositoryProvider.validateSource) }
+		catch { completion(.failure(error)); return }
 		guard !repoUrls.isEmpty else {
-			competion(false, 0)
+			completion(.success(0))
 			return
 		}
 
 		Task {
 			let fetched = await FR.fetchRepositories(from: repoUrls)
 
-			let dict = Dictionary(fetched, uniquingKeysWith: { first, _ in first })
-
 			await MainActor.run {
+				let dict = Dictionary(fetched.filter(\.isCurrent).map { ($0.url, $0.data) }, uniquingKeysWith: { first, _ in first })
 				if dict.isEmpty {
-					competion(false, 0)
+					completion(.success(0))
 				} else {
-					Storage.shared.addSources(repos: dict) { _ in
-						competion(true, dict.count)
-					}
+					do { try Storage.shared.addSources(repos: dict); completion(.success(dict.count)) }
+					catch { completion(.failure(error)) }
 				}
 			}
 		}
@@ -153,8 +153,9 @@ extension SourcesAddView {
 	}
 
 	func _restorePremium() {
-		guard RyukSignAPI.getSavedPremiumURLs() != nil || RyukSignAPI.isPremium else {
-			RyukSignAPI.clearPremiumIdentity()
+		guard RyukSignAPI.hasStoredPremiumButNotLocal || RyukSignAPI.getSavedPremiumURLs() != nil || RyukSignAPI.isPremium else {
+			do { try RyukSignAPI.clearPremiumIdentity() }
+			catch { _premiumErrorMessage = error.localizedDescription; _showPremiumError = true; return }
 			_premiumAPIKey = ""
 			_showPremiumKeyPrompt = true
 			return
@@ -169,7 +170,8 @@ extension SourcesAddView {
 	}
 
 	func _resetPremium() {
-		PremiumManager.shared.reset()
+		do { try PremiumManager.shared.reset() }
+		catch { _premiumErrorMessage = error.localizedDescription; _showPremiumError = true; return }
 		Toast.success(.localized("Premium activation has been reset"))
 		_refreshFilteredRecommendedSourcesData()
 	}

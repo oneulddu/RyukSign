@@ -241,7 +241,7 @@ final class AppInstaller: ObservableObject {
 			object: nil,
 			queue: .main
 		) { [weak self] _ in
-			self?._scheduleDeclineCheck(after: 3)
+			MainActor.assumeIsolated { self?._scheduleDeclineCheck(after: 3) }
 		}
 
 		_scheduleDeclineCheck(after: 60)
@@ -264,7 +264,7 @@ final class AppInstaller: ObservableObject {
 
 	// Slow manifest fetch can mimic a decline.
 	private func _cancelIfIdle() async {
-		if let id = app.identifier, (await UIApplication.installProgress(for: id) ?? 0) > 0 { return }
+		if let id = app.identifier, (UIApplication.installProgress(for: id) ?? 0) > 0 { return }
 		guard fallbackPage == nil else { return }
 		switch viewModel.status {
 		case .ready, .sendingManifest: _finish(.success(.cancelled))
@@ -333,7 +333,8 @@ final class AppInstaller: ObservableObject {
 			var nextStateCheck = Date()
 
 			while !Task.isCancelled, reads.idleWindow?.generation == window.generation {
-				guard let (raw, hasStarted) = await self?._sampleProgress(for: bundleID) else { return }
+				let raw = UIApplication.installProgress(for: bundleID) ?? 0.0
+				guard let (hasStarted, delivered) = await self?._sampleProgress(raw: raw) else { return }
 				let now = Date()
 
 				if raw > 0, startedAt == nil { startedAt = now }
@@ -351,6 +352,8 @@ final class AppInstaller: ObservableObject {
 				var endReason: String?
 				if hasStarted, let zeroSince, now.timeIntervalSince(zeroSince) > 2 {
 					endReason = "progress ended"
+				} else if !hasStarted, delivered, now.timeIntervalSince(pollingStarted) > 20 {
+					endReason = "progress hidden"
 				} else if !hasStarted, now.timeIntervalSince(pollingStarted) > 120 {
 					endReason = "never started"
 				} else if hasStarted, now.timeIntervalSince(lastChange) > stallLimit {
@@ -364,8 +367,7 @@ final class AppInstaller: ObservableObject {
 				}
 
 				if let endReason {
-					FileLogger.log("install watch ended: \(endReason)", category: "install")
-					await self?._verifyInstall(before: before, generation: window.generation)
+					await self?._verifyInstall(reason: endReason, delivered: delivered, before: before, generation: window.generation)
 					break
 				}
 
@@ -376,28 +378,28 @@ final class AppInstaller: ObservableObject {
 		}
 	}
 
-	private func _sampleProgress(for bundleID: String) -> (raw: Double, hasStarted: Bool) {
-		let raw = UIApplication.installProgress(for: bundleID) ?? 0.0
+	private func _sampleProgress(raw: Double) -> (hasStarted: Bool, delivered: Bool) {
 		// A range retry restarts the deadlines, not the install. Keep its peak across watchers.
 		_progressPeak = max(_progressPeak, raw)
-		if raw > 0, !Task.isCancelled, case .installing = viewModel.status {
-			let value = min(1.0, max(0.0, (raw - 0.6) / 0.3))
-			if viewModel.installProgress != value { viewModel.installProgress = value }
+		let delivered = viewModel.uploadProgress >= 1
+		if !Task.isCancelled, case .installing = viewModel.status {
+			let value = min(1.0, max(viewModel.uploadProgress * 0.6, raw) / 0.9)
+			if value > viewModel.installProgress { viewModel.installProgress = value }
 		}
-		return (raw, _progressPeak > 0)
+		return (_progressPeak > 0, delivered)
 	}
 
 	// installd only reaches 0.88 once it accepts the app.
-	private func _verifyInstall(before: InstalledAppState?, generation: Int) {
+	private func _verifyInstall(reason: String, delivered: Bool, before: InstalledAppState?, generation: Int) {
 		guard !_hasFinished, case .installing = viewModel.status,
 			_server?.payloadReads.claimInstallVerdict(generation: generation) == true else { return }
 		let after = app.identifier.flatMap(InstalledAppState.current(for:))
 		let peak = _progressPeak
 		let started = peak > 0
 		let replaced = after != nil && after != before
-		FileLogger.log("install ended, started=\(started), peak=\(peak), installed: \(after?.description ?? "none"), replaced=\(replaced)", category: "install")
+		FileLogger.log("install ended (\(reason)), started=\(started), delivered=\(delivered), peak=\(peak), installed: \(after?.description ?? "none"), replaced=\(replaced)", category: "install")
 
-		if peak < 0.85, !replaced, Self.detectsRejection {
+		if peak < 0.85, !replaced, started || !delivered, Self.detectsRejection {
 			FileLogger.error("iOS rejected \(app.identifier ?? "?") \(app.version ?? "?")", category: "install")
 			let message: String = started || after != nil
 				? .localized("iOS couldn't install the app. If a copy is already installed, delete it and try again.")

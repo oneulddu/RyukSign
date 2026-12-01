@@ -3,4 +3,5 @@
 //
 
 #include "MachOUtils.h"
+#include "ProvisionContent.h"
 #include "iconPoc.h"

@@ -28,6 +28,7 @@ struct SourcesSettingsView: View {
 			NBSection(.localized("Display")) {
 				Toggle(.localized("Show App Counts"), isOn: $_showsAppCount)
 				Toggle(.localized("News in All Repositories"), isOn: $_combinedNews)
+				PublicationToggle(.news)
 			}
 
 			NBSection(.localized("Updates")) {

@@ -12,6 +12,9 @@ import NimbleExtensions
 // MARK: - View
 struct AutoCleanupView: View {
 	@ObservedObject private var _optionsManager = OptionsManager.shared
+	@AppStorage(LibraryReplacement.olderKey) private var replaceOlder = false
+	@AppStorage(LibraryReplacement.sameKey) private var replaceSame = false
+	@AppStorage(LibraryReplacement.signedKey) private var replaceSigned = false
 
 	@AppStorage(InstallCleanup.deleteKey) private var _deleteAfterInstall: Bool = false
 	@AppStorage(InstallCleanup.clearCacheKey) private var _clearCacheAfterInstall: Bool = false
@@ -22,6 +25,13 @@ struct AutoCleanupView: View {
 	// MARK: Body
 	var body: some View {
 		NBList(.localized("Automatic Cleanup")) {
+			NBSection(.localized("Library Replacement")) {
+				Toggle("Replace older copies on import or sign", isOn: $replaceOlder)
+				Toggle("Include same-version copies", isOn: $replaceSame).disabled(!replaceOlder)
+				Toggle("Include signed copies", isOn: $replaceSigned).disabled(!replaceOlder)
+			} footer: {
+				Text("After a new copy is saved, remove matching older copies of the same kind. Imported copies never replace signed copies.")
+			}
 			NBSection(.localized("After Signing")) {
 				Toggle(.localized("Delete Imported Copy"), isOn: $_optionsManager.options.post_deleteAppAfterSigned)
 			} footer: {

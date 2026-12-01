@@ -155,32 +155,7 @@ class ServerInstaller: Identifiable, ObservableObject {
 
 				let requestID = UUID().uuidString
 				FileLogger.log("payload GET id=\(requestID) range=\(req.headers.first(name: .range) ?? "full")", category: "install")
-				let response = req.fileio.streamFile(at: package.url.path, mediaType: .binary) { [weak self, package] result in
-					defer { withExtendedLifetime(package) {} }
-					guard let self else { return }
-					switch result {
-					case .success:
-						FileLogger.log("payload stream completed id=\(requestID)", category: "install")
-					case .failure(let error):
-						// iOS drops and resumes long downloads, so the install watch decides the outcome.
-						FileLogger.error("payload stream ended early id=\(requestID): \(error)", category: "install")
-					}
-					if self.payloadReads.finish(requestID) { self._updateStatus(.installing) }
-				}
-				// IPAs are already ZIPs. Compressing HEAD's empty body advertises the
-				// compressed empty size instead of the IPA size, breaking iOS preflight.
-				response.headers.responseCompression = .disable
-				FileLogger.log("payload response id=\(requestID) HTTP \(response.status.code) bytes=\(response.headers.first(name: .contentLength) ?? "unknown")", category: "install")
-				if response.status == .ok || response.status == .partialContent {
-					guard self.payloadReads.begin(requestID) else { return Response(status: .notFound) }
-					self._updateStatus(.sendingPayload)
-				} else if response.status == .notModified {
-					// Cached bytes are available, but Vapor will not call stream completion.
-					self._updateStatus(.installing)
-				} else {
-					self._updateStatus(.broken(Abort(response.status, reason: "Could not serve the signed IPA.")))
-				}
-				return response
+				return self._payload(package, for: req, requestID: requestID)
 			case "/healthz":
 				return Response(status: .ok)
 			case "/install":
@@ -190,6 +165,78 @@ class ServerInstaller: Identifiable, ObservableObject {
 			default:
 				return Response(status: .notFound)
 			}
+		}
+	}
+
+	private func _payload(_ package: InstallationArchive, for req: Request, requestID: String) -> Response {
+		let file = package.url
+		let response = req.fileio.streamFile(at: file.path, mediaType: .binary) { [weak self, package] result in
+			defer { withExtendedLifetime(package) {} }
+			guard let self else { return }
+			switch result {
+			case .success:
+				FileLogger.log("payload stream completed id=\(requestID)", category: "install")
+			case .failure(let error):
+				// iOS drops and resumes long downloads, so the install watch decides the outcome.
+				FileLogger.error("payload stream ended early id=\(requestID): \(error)", category: "install")
+			}
+			if self.payloadReads.finish(requestID) { self._updateStatus(.installing) }
+		}
+		// IPAs are already ZIPs. Compressing HEAD's empty body advertises the
+		// compressed empty size instead of the IPA size, breaking iOS preflight.
+		response.headers.responseCompression = .disable
+		FileLogger.log("payload response id=\(requestID) HTTP \(response.status.code) bytes=\(response.headers.first(name: .contentLength) ?? "unknown")", category: "install")
+
+		if response.status == .ok || response.status == .partialContent {
+			guard self.payloadReads.begin(requestID) else { return Response(status: .notFound) }
+			self._updateStatus(.sendingPayload)
+
+			if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init), size > 0 {
+				let bounds = response.headers.first(name: .contentRange)?
+					.split(whereSeparator: { " -/".contains($0) })
+					.compactMap { Int64($0) } ?? []
+				let start = bounds.count == 3 ? bounds[0] : 0
+				let end = bounds.count == 3 ? bounds[1] + 1 : size
+
+				response.body = .init(managedAsyncStream: { [weak self, package] writer in
+					defer { withExtendedLifetime(package) {} }
+					var handle: FileIO.FileChunks?
+					var sent = start
+					var percent = -1
+					do {
+						let chunks = try await req.fileio.readFile(at: file.path, chunkSize: 1 << 20, offset: start, byteCount: Int(end - start))
+						handle = chunks
+						for try await chunk in chunks {
+							try await writer.writeBuffer(chunk)
+							sent += Int64(chunk.readableBytes)
+							if Int(sent * 100 / size) != percent {
+								percent = Int(sent * 100 / size)
+								self?._updateUpload(Double(sent) / Double(size))
+							}
+						}
+					} catch {
+						try? await handle?.closeHandle()
+						FileLogger.error("payload stream ended early id=\(requestID) at \(sent)/\(size): \(error)", category: "install")
+						if self?.payloadReads.finish(requestID) == true { self?._updateStatus(.installing) }
+						throw error
+					}
+					FileLogger.log("payload stream completed id=\(requestID)", category: "install")
+					if self?.payloadReads.finish(requestID) == true { self?._updateStatus(.installing) }
+				}, count: Int(end - start), byteBufferAllocator: req.byteBufferAllocator)
+			}
+		} else if response.status == .notModified {
+			// Cached bytes are available, but Vapor will not call stream completion.
+			self._updateStatus(.installing)
+		} else {
+			self._updateStatus(.broken(Abort(response.status, reason: "Could not serve the signed IPA.")))
+		}
+		return response
+	}
+
+	private func _updateUpload(_ fraction: Double) {
+		DispatchQueue.main.async {
+			guard self._acceptsUpdates else { return }
+			if fraction > self.viewModel.uploadProgress { self.viewModel.uploadProgress = fraction }
 		}
 	}
 	

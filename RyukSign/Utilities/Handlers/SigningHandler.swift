@@ -9,11 +9,13 @@ import Foundation
 import ZsignC
 import UIKit
 import OSLog
+import Darwin
 
 final class SigningHandler: NSObject {
 	private let _fileManager = FileManager.default
 	private let _uuid = UUID().uuidString
 	private var _movedAppPath: URL?
+	private var _lap = Date()
 	// using uuid string is the best way to find the
 	// app we want to sign, it does not matter what
 	// type of app it is
@@ -33,7 +35,7 @@ final class SigningHandler: NSObject {
 	private var _appDescription: String?
 	private var _didAddToDatabase = false
 	private(set) var signedApp: Signed?
-	
+
 	init(app: AppInfoPresentable, options: Options = OptionsManager.shared.options) {
 		self._app = app
 		self._options = options
@@ -42,7 +44,7 @@ final class SigningHandler: NSObject {
 			.appendingPathComponent("FeatherSigning_\(_uuid)", isDirectory: true)
 		super.init()
 	}
-	
+
 	func copy() async throws {
 		guard let appUrl = await MainActor.run(body: { Storage.shared.getAppDirectory(for: _app) }) else {
 			throw SigningFileHandlerError.appNotFound
@@ -52,8 +54,14 @@ final class SigningHandler: NSObject {
 
 		let movedAppURL = _uniqueWorkDir.appendingPathComponent(appUrl.lastPathComponent)
 
-		try _fileManager.copyItem(at: appUrl, to: movedAppURL)
+		// APFS clonefile clones the whole bundle tree in one syscall instead of copying file by file.
+		let cloned = clonefile(appUrl.path, movedAppURL.path, 0) == 0
+		if !cloned {
+			try? _fileManager.removeItem(at: movedAppURL)
+			try _fileManager.copyItem(at: appUrl, to: movedAppURL)
+		}
 		_movedAppPath = movedAppURL
+		_makeWritable(movedAppURL)
 		SigningLog.shared.info(.localized("Copied app bundle"))
 
 		// Capture the original bundle id BEFORE any modifications (PPQ protection, etc.).
@@ -63,6 +71,42 @@ final class SigningHandler: NSObject {
 		}
 
 		Logger.misc.info("[\(self._uuid)] Moved Payload to: \(movedAppURL.path)")
+		_logStep(cloned ? "clone" : "copy")
+	}
+
+	// zsign opens Mach-Os read-write and silently skips any it can't, leaving them unsigned.
+	private func _makeWritable(_ root: URL) {
+		var paths = [root.path]
+		if let fileEnum = _fileManager.enumerator(atPath: root.path) {
+			while let file = fileEnum.nextObject() as? String {
+				paths.append(root.appendingPathComponent(file).path)
+			}
+		}
+
+		var fixed = 0
+		for path in paths {
+			var info = stat()
+			guard
+				lstat(path, &info) == 0,
+				info.st_mode & S_IFMT != S_IFLNK,
+				info.st_mode & S_IWUSR == 0
+			else {
+				continue
+			}
+			if chmod(path, (info.st_mode & 0o7777) | S_IWUSR) == 0 {
+				fixed += 1
+			}
+		}
+
+		if fixed > 0 {
+			Logger.signing.notice("[\(self._uuid, privacy: .public)] made \(fixed) read-only items writable")
+		}
+	}
+
+	private func _logStep(_ step: String) {
+		let now = Date()
+		Logger.signing.notice("[\(self._uuid, privacy: .public)] \(step, privacy: .public) \(now.timeIntervalSince(self._lap), format: .fixed(precision: 3))s")
+		_lap = now
 	}
 	
 	func modify() async throws {
@@ -136,6 +180,15 @@ final class SigningHandler: NSObject {
 		
 		// iOS "26" (19) needs special treatment
 		try await _locateMachosAndFixupArm64eSlice(for: movedAppPath)
+		_logStep("arm64e fixup")
+
+		if _options.signingOption == .default {
+			if _options.mergeEntitlements && _options.appEntitlementsFile == nil {
+				try await _mergeEntitlements(for: movedAppPath)
+			} else if _options.appEntitlementsFile == nil {
+				try await _fixProfileEntitlements()
+			}
+		}
 
 		if _options.signingOption == .default, _options.removeAppGroups {
 			try await _removeAppGroups()
@@ -144,13 +197,14 @@ final class SigningHandler: NSObject {
 		if _options.keychainIsolation {
 			try await _isolateKeychainGroups(for: movedAppPath)
 		}
+		_logStep("entitlements")
 
 		let handler = ZsignHandler(appUrl: movedAppPath, options: _options, cert: appCertificate)
 		try await handler.disinject()
 		if _options.blockSandboxEscape {
 			try TweakHandler(app: movedAppPath, options: _options).injectSandboxEscapeGuard()
 		}
-		
+
 		if
 			_options.signingOption == .default,
 			let cert = appCertificate
@@ -163,9 +217,12 @@ final class SigningHandler: NSObject {
 		} else {
 			throw SigningFileHandlerError.missingCertifcate
 		}
-		
+		_logStep("zsign")
+
 		try await self.move()
+		_logStep("move")
 		try await self.addToDatabase()
+		_logStep("database")
 		
 	}
 	
@@ -193,6 +250,7 @@ final class SigningHandler: NSObject {
 			throw SigningFileHandlerError.appNotFound
 		}
 
+		await MainActor.run { LibraryScratch.protect(_uuid, owner: self) }
 		signedApp = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Signed, Error>) in
 			let bundle = Bundle(url: appUrl)
 
@@ -207,6 +265,7 @@ final class SigningHandler: NSObject {
 				appDescription: _appDescription
 			) { signed in
 				if case .success = signed {
+					PublicAcquisition.copy(from: self._app.uuid, to: self._uuid)
 					AppOrigins.shared.copy(from: self._app.uuid, to: self._uuid)
 					Logger.signing.info("[\(self._uuid)] Added to database (original ID: \(self._originalBundleIdentifier ?? "nil"), current ID: \(bundle?.bundleIdentifier ?? "nil"))")
 				}
@@ -215,6 +274,14 @@ final class SigningHandler: NSObject {
 		}
 
 		_didAddToDatabase = true
+		await MainActor.run {
+			if let signedApp { LibraryScratch.protect(_uuid, owner: signedApp) }
+		}
+	}
+
+	@MainActor func commitDurableOutput(_ signed: Signed) {
+		LibraryScratch.release(_uuid)
+		LibraryReplacement.retire(afterSaving: signed, freshUUID: _uuid, replaceOlderEligible: _options.signingOption != .onlyModify)
 	}
 	
 	private func _directory() async throws -> URL {
@@ -232,6 +299,74 @@ final class SigningHandler: NSObject {
 }
 
 extension SigningHandler {
+	@MainActor
+	private func _mergeEntitlements(for app: URL) async throws {
+		guard let executable = Bundle(url: app)?.executableURL else {
+			throw SigningFileHandlerError.appNotFound
+		}
+		guard
+			let binaryEntitlements = MachOEntitlements.read(forExecutableAt: executable),
+			let base = _baseEntitlements(),
+			let teamId = _teamIdentifier(from: base)
+		else {
+			return
+		}
+
+		var dict = (base as? [String: Any]) ?? [:]
+		_fixICloudServices(in: &dict)
+
+		if let bundleId = _options.appIdentifier ?? _app.identifier, !bundleId.isEmpty {
+			func replaceWildcards(in value: Any) -> Any {
+				if let stringValue = value as? String {
+					return stringValue.replacingOccurrences(of: "*", with: bundleId)
+				} else if let arrayValue = value as? [Any] {
+					return arrayValue.map { replaceWildcards(in: $0) }
+				} else if let dictValue = value as? [String: Any] {
+					return dictValue.mapValues { replaceWildcards(in: $0) }
+				}
+				return value
+			}
+
+			for (key, value) in dict {
+				if key == "com.apple.developer.associated-domains" || key == "application-identifier" {
+					continue
+				}
+				dict[key] = replaceWildcards(in: value)
+			}
+		}
+
+		if let binaryGroups = binaryEntitlements["keychain-access-groups"] as? [String] {
+			let updated = binaryGroups.compactMap { group -> String? in
+				guard let dot = group.firstIndex(of: "."),
+					  _isTeamIdentifier(String(group[..<dot])) else { return nil }
+				let suffix = String(group[group.index(after: dot)...])
+				return suffix.isEmpty ? nil : "\(teamId).\(suffix)"
+			}
+			if !updated.isEmpty {
+				dict["keychain-access-groups"] = updated
+			}
+		}
+
+		try _useEntitlements(dict as NSDictionary)
+		SigningLog.shared.info(.localized("Merged binary entitlements"))
+	}
+
+	@MainActor
+	private func _fixProfileEntitlements() async throws {
+		guard let base = _baseEntitlements(), var dict = base as? [String: Any] else { return }
+		if _fixICloudServices(in: &dict) {
+			try _useEntitlements(dict as NSDictionary)
+		}
+	}
+
+	// Profiles grant iCloud as `icloud-services = "*"`, but CloudKit throws CKException on a string instead of an array.
+	@discardableResult
+	private func _fixICloudServices(in entitlements: inout [String: Any]) -> Bool {
+		guard entitlements["com.apple.developer.icloud-services"] is String else { return false }
+		entitlements["com.apple.developer.icloud-services"] = ["CloudKit", "CloudDocuments"]
+		return true
+	}
+
 	@MainActor
 	private func _isolateKeychainGroups(for app: URL) async throws {
 		guard
@@ -486,13 +621,18 @@ extension SigningHandler {
 		}
 	}
 	
-	// horrible edge-case
 	private func _removeWatchIfNeeded(for app: URL) async throws {
 		let watchDir = app.appendingPathComponent("Watch")
 		guard _fileManager.fileExists(atPath: watchDir.path) else { return }
-		
+
+		if _options.removeWatchApp {
+			try? _fileManager.removeItem(at: watchDir)
+			SigningLog.shared.info(.localized("Removed Apple Watch app"))
+			return
+		}
+
 		let contents = try _fileManager.contentsOfDirectory(at: watchDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-		
+
 		for app in contents where app.pathExtension == "app" {
 			let infoPlist = app.appendingPathComponent("Info.plist")
 			if !_fileManager.fileExists(atPath: infoPlist.path) {

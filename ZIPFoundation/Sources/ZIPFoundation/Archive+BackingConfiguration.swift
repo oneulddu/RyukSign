@@ -41,22 +41,9 @@ extension Archive {
     }
 
     static func makeBackingConfiguration(for url: URL, mode: AccessMode) throws
-    -> BackingConfiguration {
+    -> (BackingConfiguration, BackingRevision) {
         let fileManager = FileManager()
-        switch mode {
-        case .read:
-            let fileSystemRepresentation = fileManager.fileSystemRepresentation(withPath: url.path)
-            guard let archiveFile = fopen(fileSystemRepresentation, "rb") else {
-                throw POSIXError(errno, path: url.path)
-            }
-            guard let (eocdRecord, zip64EOCD) = Archive.scanForEndOfCentralDirectoryRecord(in: archiveFile) else {
-                fclose(archiveFile)
-                throw ArchiveError.missingEndOfCentralDirectoryRecord
-            }
-            return BackingConfiguration(file: archiveFile,
-                                        endOfCentralDirectoryRecord: eocdRecord,
-                                        zip64EndOfCentralDirectory: zip64EOCD)
-        case .create:
+        if mode == .create {
             let endOfCentralDirectoryRecord = EndOfCentralDirectoryRecord(numberOfDisk: 0, numberOfDiskStart: 0,
                                                                           totalNumberOfEntriesOnDisk: 0,
                                                                           totalNumberOfEntriesInCentralDirectory: 0,
@@ -65,20 +52,22 @@ extension Archive {
                                                                           zipFileCommentLength: 0,
                                                                           zipFileCommentData: Data())
             try endOfCentralDirectoryRecord.data.write(to: url, options: .withoutOverwriting)
-            fallthrough
-        case .update:
-            let fileSystemRepresentation = fileManager.fileSystemRepresentation(withPath: url.path)
-            guard let archiveFile = fopen(fileSystemRepresentation, "rb+") else {
-                throw POSIXError(errno, path: url.path)
-            }
+        }
+        let fileSystemRepresentation = fileManager.fileSystemRepresentation(withPath: url.path)
+        guard let archiveFile = fopen(fileSystemRepresentation, mode == .read ? "rb" : "rb+") else {
+            throw POSIXError(errno, path: url.path)
+        }
+        do {
+            let openedRevision = try BackingRevision(descriptorStat(fileno(archiveFile)))
             guard let (eocdRecord, zip64EOCD) = Archive.scanForEndOfCentralDirectoryRecord(in: archiveFile) else {
-                fclose(archiveFile)
                 throw ArchiveError.missingEndOfCentralDirectoryRecord
             }
-            fseeko(archiveFile, 0, SEEK_SET)
-            return BackingConfiguration(file: archiveFile,
-                                        endOfCentralDirectoryRecord: eocdRecord,
-                                        zip64EndOfCentralDirectory: zip64EOCD)
+            if mode != .read, fseeko(archiveFile, 0, SEEK_SET) != 0 { throw ArchiveError.unreadableArchive }
+            return (BackingConfiguration(file: archiveFile, endOfCentralDirectoryRecord: eocdRecord,
+                                         zip64EndOfCentralDirectory: zip64EOCD), openedRevision)
+        } catch {
+            fclose(archiveFile)
+            throw error
         }
     }
 

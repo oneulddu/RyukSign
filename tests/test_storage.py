@@ -1,12 +1,17 @@
 """Exercise production storage transactions with the real model and isolated SQLite."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+from test_source_updates import declaration, github_repository_parser
 
 root = Path(__file__).resolve().parents[1]
 model_path = root / "RyukSign/Backend/Storage/Feather.xcdatamodeld"
-model = ET.parse(model_path / "Feather.xcdatamodel/contents").getroot()
+import plistlib
+current_model = plistlib.loads((model_path / ".xccurrentversion").read_bytes())["_XCCurrentVersionName"]
+contents_file = next((model_path / current_model).glob("[Cc]ontents"))
+model = ET.parse(contents_file).getroot()
 types = {"String": "String?", "Date": "Date?", "URI": "URL?", "Boolean": "Bool", "Integer 32": "Int32"}
 classes = []
 for entity in model.findall("entity"):
@@ -27,9 +32,11 @@ def source(name):
 
 # Substitute only the container/model location and defaults suite; keep actual load/save methods.
 storage = source("Storage.swift").replace("NSPersistentContainer(name: _name)", "makeContainer()").replace("UserDefaults.standard", "testDefaults")
-certificate = source("Storage+Certificate.swift").replace("import Zsign\n", "")
+certificate = source("Storage+Certificate.swift").replace("import Zsign\n", "").replace("UserDefaults.standard", "testDefaults")
 # Network revocation and profile decoding are not part of this transaction test.
-certificate = certificate[:certificate.index("\n\tfunc revokagedCertificate")] + "\n}"
+rev_start = certificate.index("\n\tfunc revokagedCertificate")
+all_start = certificate.index("\n\tfunc getAllCertificates")
+certificate = certificate[:rev_start] + certificate[all_start:]
 program = r'''
 import Foundation
 import CoreData
@@ -42,9 +49,9 @@ struct UIImpactFeedbackGenerator {
     func impactOccurred() {}
 }
 let testRoot = URL(fileURLWithPath: CommandLine.arguments[1])
-let defaultsName = "RyukSignStorageTest-" + UUID().uuidString
+let defaultsName = "RyukSignStorageTest-" + testRoot.lastPathComponent
 let testDefaults = UserDefaults(suiteName: defaultsName)!
-let sharedModel = NSManagedObjectModel(contentsOf: testRoot.appendingPathComponent("Feather.momd"))!
+let sharedModel = NSManagedObjectModel(contentsOf: URL(fileURLWithPath:CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("Feather.momd"))!
 var storeURL: URL { testRoot.appendingPathComponent("library.sqlite") }
 func makeContainer() -> NSPersistentContainer {
     let container = NSPersistentContainer(name: "Feather", managedObjectModel: sharedModel)
@@ -63,11 +70,12 @@ extension FileManager {
     }
 }
 struct ASRepository { var name: String?; var id: String?; var currentIconURL: URL? = nil }
-enum RyukSignAPI {
-    static var unregistered = 0
-    static func unregisterPremiumSourceIfNeeded(_ url: URL, remainingSourceURLs: [URL]) { unregistered += 1 }
+@MainActor final class PremiumManager {
+    static let shared = PremiumManager()
+    func refresh() {}
 }
-''' + "\n".join(classes) + storage + source("Storage+Imported.swift") + source("Storage+Signed.swift") + source("Storage+Shared.swift") + certificate + source("Storage+Sources.swift").replace("import AltSourceKit", "") + r'''
+enum BackupManifest {struct Source {let identifier:String,name:String?,url:URL,iconURL:URL?}}
+''' + "\n".join((root / 'RyukSign/Backend/GitHub' / f).read_text() for f in ['SourceURLPolicy.swift','PremiumOrigin.swift']) + "\n" + "\n".join(classes) + storage + source("Storage+Imported.swift") + source("Storage+Signed.swift") + source("Storage+Shared.swift") + certificate + source("Storage+Sources.swift").replace("import AltSourceKit", "") + r'''
 var revocationChecks = 0
 extension Storage {
     func revokagedCertificate(for cert: CertificatePair) { revocationChecks += 1 }
@@ -99,13 +107,16 @@ func sentinel(_ relative: String) throws -> URL {
 }
 @main struct Check {
     @MainActor static func main() async throws {
-        let fm = FileManager.default
         defer { testDefaults.removePersistentDomain(forName: defaultsName) }
+        if CommandLine.arguments.count == 5 && CommandLine.arguments[2] != "-com.apple.CoreData.ConcurrencyDebug" {
+            try AuthorityCheck.run(Array(CommandLine.arguments.dropFirst(2)));return
+        }
+        let fm = FileManager.default
         let files = try ["Signed/keep/app", "Unsigned/keep/app", "Certificates/keep/key.p12"].map(sentinel)
         testDefaults.set(7, forKey: "feather.selectedCert")
         let corrupt = Data("not a SQLite database".utf8)
         try corrupt.write(to: storeURL)
-        let storage = Storage()
+        let storage = Storage.shared
         assert(!storage.isReady && storage.loadError != nil)
         assert(!testDefaults.bool(forKey: "feather.sortIndexMigrated"))
         assert(try Data(contentsOf: storeURL) == corrupt)
@@ -168,17 +179,19 @@ func sentinel(_ relative: String) throws -> URL {
         let sourceURL = URL(string: "https://example.test/source")!
         let repo = ASRepository(name: "Source", id: "source")
         _ = Imported(context: storage.context)
-        callbacks = 0
-        storage.addSources(repos: [sourceURL: repo]) { error in callbacks += 1; assert(error != nil) }
-        assert(callbacks == 1 && !storage.context.hasChanges)
+        do { try storage.addSources(repos: [sourceURL: repo]); fatalError("invalid batch saved") } catch {}
+        assert(!storage.context.hasChanges)
         assert(try storage.context.count(for: AltSource.fetchRequest()) == 0)
         storage.addSource(sourceURL, repository: repo) { assert($0 == nil) }
         let source = try storage.context.fetch(AltSource.fetchRequest()).first!
+        PremiumAuthority.storage = DiskRegistry()
+        PremiumAuthority.installationFile = testRoot.appendingPathComponent("install/id")
+        try AuthorityCheck.grant(sourceURL,identifier:"source")
         _ = Imported(context: storage.context)
-        storage.deleteSource(for: source)
-        assert(RyukSignAPI.unregistered == 0 && storage.sourceExists("source"))
-        storage.deleteSource(for: source)
-        assert(RyukSignAPI.unregistered == 1 && !storage.sourceExists("source"))
+        do { try storage.deleteSource(for: source); fatalError("invalid deletion saved") } catch {}
+        assert(PremiumAuthority.contains(sourceURL) && storage.sourceExists("source"))
+        try storage.deleteSource(for: source)
+        assert(!PremiumAuthority.contains(sourceURL) && !storage.sourceExists("source"))
 
         // The background caller must receive the result after a durable, queue-confined save.
         let background = await Task.detached { insert(storage, id: "background").map { _ in () } }.value
@@ -233,11 +246,29 @@ func sentinel(_ relative: String) throws -> URL {
 }
 '''
 program = program.replace("assert(try ", "assert(try! ")
+backup = (root/'RyukSign/Backend/Observable/BackupManager.swift').read_text()
+program += '\n' + github_repository_parser()
+program += '\n' + source('SourceClassification.swift') + '\nenum BackupPolicy {\n' + declaration(backup,'static func exportableSources(') + '\n}\n'
+program += 'enum ResetCheck {\n' + declaration((root/'RyukSign/Views/Settings/Reset/ResetView.swift').read_text(),'static func resetSources(') + '\n}\n'
+program += (root/'tests/premium_storage_checks.swift').read_text()
 with tempfile.TemporaryDirectory(prefix="ryuksign-storage-test-") as directory:
     tmp = Path(directory)
+    env = dict(os.environ, CFFIXED_USER_HOME=directory)
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
     subprocess.run(["xcrun", "momc", "--sdkroot", sdk, str(model_path), str(tmp / "Feather.momd")], check=True)
     swift = tmp / "check.swift"
     swift.write_text(program)
     subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library", str(swift), "-o", str(tmp / "check")], check=True)
-    subprocess.run([str(tmp / "check"), directory, "-com.apple.CoreData.ConcurrencyDebug", "1"], check=True)
+    subprocess.run([str(tmp / "check"), directory, "-com.apple.CoreData.ConcurrencyDebug", "1"], check=True, env=env)
+    for scenario in ('activation','replacement','deletion','reset'):
+        for boundary in ('before','prepared','saved','keychainFailure','saveFailure'):
+            with tempfile.TemporaryDirectory(dir=directory) as case:
+                def run(mode):
+                    return subprocess.run([str(tmp/'check'),case,mode,scenario,boundary],timeout=15,env=env).returncode
+                assert run('seed') == 0
+                assert run('change') == (73 if boundary in ('before','prepared','saved') else 0), (scenario,boundary)
+                assert run('verify') == 0, (scenario,boundary)
+    for contract in ('classification','batch','query','markers','ipv6','idn'):
+        with tempfile.TemporaryDirectory(dir=directory) as case:
+            subprocess.run([str(tmp/'check'),case,contract,'backup','complete'],check=True,timeout=15,env=env)
+    print('PASS: 12 SQLite crash cuts, 8 write/save failures, provenance, collisions and bulk reset')

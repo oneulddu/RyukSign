@@ -71,8 +71,11 @@ final class BackgroundTaskManager {
 		guard !_isRunning else { return }
 
 		do {
-			try AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
-			try AVAudioSession.sharedInstance().setActive(true)
+			let session = AVAudioSession.sharedInstance()
+			if session.category != .playback || !session.categoryOptions.contains(.mixWithOthers) {
+				try session.setCategory(.playback, options: .mixWithOthers)
+			}
+			try session.setActive(true)
 		} catch {
 			return
 		}

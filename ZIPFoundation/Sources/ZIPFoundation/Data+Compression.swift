@@ -82,13 +82,64 @@ extension Data {
     ///   - provider: A closure that accepts a position and a chunk size. Returns a `Data` chunk.
     ///   - consumer: A closure that processes the result of the decompress operation.
     /// - Returns: The checksum of the processed content.
-    public static func decompress(size: Int64, bufferSize: Int, skipCRC32: Bool,
+    public static func decompress(size: Int64, bufferSize: Int, skipCRC32: Bool, expectedSize: UInt64? = nil,
                                   provider: Provider, consumer: Consumer) throws -> CRC32 {
         #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS) || os(watchOS)
-        return try self.process(operation: COMPRESSION_STREAM_DECODE, size: size, bufferSize: bufferSize,
-                                skipCRC32: skipCRC32, provider: provider, consumer: consumer)
+        guard size > 0, bufferSize > 0 else { throw CompressionError.invalidStream }
+        let pointer = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { pointer.deallocate() }
+        guard compression_stream_init(pointer, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw CompressionError.invalidStream
+        }
+        defer { compression_stream_destroy(pointer) }
+        var position: Int64 = 0, produced: UInt64 = 0, crc: CRC32 = 0
+        while position < size {
+            // Compression can consume trailing lookahead. Keep the final byte separate
+            // so END on any proper prefix cannot masquerade as exact consumption.
+            let count = Int(Swift.min(Swift.max(1, size - position - 1), Int64(bufferSize)))
+            let chunk = try provider(position, count)
+            guard chunk.count == count else { throw CompressionError.corruptedData }
+            position += Int64(count)
+            let ended = try chunk.withUnsafeBytes { input -> Bool in
+                pointer.pointee.src_ptr = input.bindMemory(to: UInt8.self).baseAddress!
+                pointer.pointee.src_size = count
+                repeat {
+                    let before = pointer.pointee.src_size
+                    var output = Data(count: bufferSize)
+                    let status = output.withUnsafeMutableBytes { bytes in
+                        pointer.pointee.dst_ptr = bytes.bindMemory(to: UInt8.self).baseAddress!
+                        pointer.pointee.dst_size = bufferSize
+                        return compression_stream_process(pointer, 0)
+                    }
+                    guard status == COMPRESSION_STATUS_OK || status == COMPRESSION_STATUS_END else { throw CompressionError.corruptedData }
+                    output.count = bufferSize - pointer.pointee.dst_size
+                    let (sum, overflow) = produced.addingReportingOverflow(UInt64(output.count))
+                    guard !overflow, sum <= expectedSize ?? UInt64.max else { throw CompressionError.corruptedData }
+                    produced = sum
+                    if !output.isEmpty {
+                        if !skipCRC32 { crc = output.crc32(checksum: crc) }
+                        try consumer(output)
+                    }
+                    if status == COMPRESSION_STATUS_END {
+                        guard pointer.pointee.src_size == 0, position == size, expectedSize == nil || produced == expectedSize else {
+                            throw CompressionError.corruptedData
+                        }
+                        return true
+                    }
+                    if before == pointer.pointee.src_size && output.isEmpty {
+                        guard before == 0 else { throw CompressionError.corruptedData }
+                        break
+                    }
+                } while true
+                return false
+            }
+            if ended { return crc }
+        }
+        throw CompressionError.corruptedData
         #else
-        return try self.decode(bufferSize: bufferSize, skipCRC32: skipCRC32, provider: provider, consumer: consumer)
+        guard size > 0 else { throw CompressionError.invalidStream }
+        return try self.inflateImport(size: UInt64(size), expectedSize: expectedSize, bufferSize: bufferSize,
+                                      skipCRC32: skipCRC32, provider: provider, consumer: consumer)
         #endif
     }
 }
@@ -214,49 +265,6 @@ extension Data {
         return zipCRC32
     }
 
-    static func decode(bufferSize: Int, skipCRC32: Bool, provider: Provider, consumer: Consumer) throws -> CRC32 {
-        var stream = z_stream()
-        let streamSize = Int32(MemoryLayout<z_stream>.size)
-        var result = inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, streamSize)
-        defer { inflateEnd(&stream) }
-        guard result == Z_OK else { throw CompressionError.invalidStream }
-        var unzipCRC32 = CRC32(0)
-        var position: Int64 = 0
-        repeat {
-            stream.avail_in = UInt32(bufferSize)
-            var chunk = try provider(position, bufferSize)
-            position += Int64(chunk.count)
-            try chunk.withUnsafeMutableBytes { (rawBufferPointer) in
-                if let baseAddress = rawBufferPointer.baseAddress, rawBufferPointer.count > 0 {
-                    let pointer = baseAddress.assumingMemoryBound(to: UInt8.self)
-                    stream.next_in = pointer
-                    repeat {
-                        var outputData = Data(count: bufferSize)
-                        stream.avail_out = UInt32(bufferSize)
-                        try outputData.withUnsafeMutableBytes { (rawBufferPointer) in
-                            if let baseAddress = rawBufferPointer.baseAddress, rawBufferPointer.count > 0 {
-                                let pointer = baseAddress.assumingMemoryBound(to: UInt8.self)
-                                stream.next_out = pointer
-                            } else {
-                                throw CompressionError.corruptedData
-                            }
-                            result = inflate(&stream, Z_NO_FLUSH)
-                            guard result != Z_NEED_DICT &&
-                                result != Z_DATA_ERROR &&
-                                result != Z_MEM_ERROR else {
-                                    throw CompressionError.corruptedData
-                            }
-                        }
-                        let remainingLength = UInt32(bufferSize) - stream.avail_out
-                        outputData.count = Int(remainingLength)
-                        try consumer(outputData)
-                        if !skipCRC32 { unzipCRC32 = outputData.crc32(checksum: unzipCRC32) }
-                    } while stream.avail_out == 0
-                }
-            }
-        } while result != Z_STREAM_END
-        return unzipCRC32
-    }
 }
 
 #endif

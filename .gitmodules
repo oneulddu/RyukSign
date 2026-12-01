@@ -1,7 +1,8 @@
 [submodule "Zsign"]
 	path = Zsign
-	url = https://github.com/faroukbmiled/zsign.git
+	url = https://github.com/seomin0610/zsign.git
 	branch = package
 [submodule "IDeviceKitten"]
 	path = IDeviceKitten
-	url = https://github.com/oneulddu/idevicekit.git
+	url = https://github.com/seomin0610/IDeviceKit.git
+	branch = main

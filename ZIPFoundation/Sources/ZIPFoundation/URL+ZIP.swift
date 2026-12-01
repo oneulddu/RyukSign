@@ -10,18 +10,12 @@
 
 import Foundation
 
-extension URL {
+public extension URL {
+    func isContained(in parentDirectoryURL: URL) -> Bool {
+        parentDirectoryURL.resolvingContainedPath(path) != nil
+    }
 
-    static func temporaryReplacementDirectoryURL(for archive: Archive) -> URL {
-        #if swift(>=5.0) || os(macOS) || os(iOS) || os(tvOS) || os(visionOS) || os(watchOS)
-        if archive.url.isFileURL,
-           let tempDir = try? FileManager().url(for: .itemReplacementDirectory, in: .userDomainMask,
-                                                appropriateFor: archive.url, create: true) {
-            return tempDir
-        }
-        #endif
-
-        return URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(
-            ProcessInfo.processInfo.globallyUniqueString)
+    func resolvingContainedPath(_ path: String) -> URL? {
+        try? ExtractionRoot(self).targetURL(Data(path.utf8))
     }
 }

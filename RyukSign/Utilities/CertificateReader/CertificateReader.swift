@@ -5,38 +5,18 @@
 //  Created by samara on 16.04.2025.
 //
 
-import UIKit
-import OSLog
+import Foundation
 
-class CertificateReader: NSObject {
-	let file: URL?
-	var decoded: Certificate?
-	
+struct CertificateReader {
+	let decoded: Certificate?
+
 	init(_ file: URL?) {
-		self.file = file
-		super.init()
-		self.decoded = self._readAndDecode()
+		decoded = file.flatMap { Self.decode(Certificate.self, from: $0) }
 	}
-	
-	private func _readAndDecode() -> Certificate? {
-		guard let file = file else { return nil }
-		
-		do {
-			let fileData = try Data(contentsOf: file)
-			
-			guard let xmlRange = fileData.range(of: Data("<?xml".utf8)) else {
-				Logger.misc.error("XML start not found")
-				return nil
-			}
-			
-			let xmlData = fileData.subdata(in: xmlRange.lowerBound..<fileData.endIndex)
-			
-			let decoder = PropertyListDecoder()
-			let data = try decoder.decode(Certificate.self, from: xmlData)
-			return data
-		} catch {
-			Logger.misc.error("Error extracting certificate: \(error.localizedDescription)")
-			return nil
-		}
+
+	static func decode<T: Decodable>(_ type: T.Type, from file: URL) -> T? {
+		guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+			  let bytes = try? Data(contentsOf: file), let content = RSProvisionContent(bytes) else { return nil }
+		return try? PropertyListDecoder().decode(type, from: content)
 	}
 }

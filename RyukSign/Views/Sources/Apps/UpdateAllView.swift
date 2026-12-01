@@ -198,7 +198,7 @@ struct UpdateAllView: View {
 		guard !_selected.isEmpty else { return }
 		NBHaptic.notify(.success)
 		for candidate in _selected {
-			DownloadManager.shared.startDownload(for: candidate.app, then: _action)
+			AppUpdateChecker.shared.startUpdate(candidate, then: _action)
 		}
 		_dismiss()
 	}

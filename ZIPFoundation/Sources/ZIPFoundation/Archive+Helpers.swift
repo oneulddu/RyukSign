@@ -16,8 +16,7 @@ extension Archive {
 
     func readUncompressed(entry: Entry, bufferSize: Int, skipCRC32: Bool,
                           progress: Progress? = nil, with consumer: Consumer) throws -> CRC32 {
-        let size = entry.centralDirectoryStructure.effectiveUncompressedSize
-        guard size <= .max else { throw ArchiveError.invalidEntrySize }
+        let size = entry.uncompressedSize
         return try Data.consumePart(of: Int64(size), chunkSize: bufferSize, skipCRC32: skipCRC32,
                                     provider: { (_, chunkSize) -> Data in
                                         return try Data.readChunk(of: chunkSize, from: self.archiveFile)
@@ -30,13 +29,9 @@ extension Archive {
 
     func readCompressed(entry: Entry, bufferSize: Int, skipCRC32: Bool, useZlib: Bool = false,
                         progress: Progress? = nil, with consumer: Consumer) throws -> CRC32 {
-        let size = entry.centralDirectoryStructure.effectiveCompressedSize
-        guard size <= .max else { throw ArchiveError.invalidEntrySize }
+        let size = entry.compressedSize
         if useZlib {
-            // Take the bound from the central directory, like `size` above. A ZIP64-format
-            // data descriptor behind a non-ZIP64 central record is otherwise misread as 32-bit.
-            let expectedSize = entry.centralDirectoryStructure.effectiveUncompressedSize
-            return try Data.inflateImport(size: size, expectedSize: expectedSize,
+            return try Data.inflateImport(size: size, expectedSize: entry.uncompressedSize,
                 bufferSize: bufferSize, skipCRC32: skipCRC32,
                 provider: { _, count in try Data.readChunk(of: count, from: self.archiveFile) },
                 consumer: { data in
@@ -45,7 +40,7 @@ extension Archive {
                     progress?.completedUnitCount += Int64(data.count)
                 })
         }
-        return try Data.decompress(size: Int64(size), bufferSize: bufferSize, skipCRC32: skipCRC32,
+        return try Data.decompress(size: Int64(size), bufferSize: bufferSize, skipCRC32: skipCRC32, expectedSize: entry.uncompressedSize,
                                    provider: { (_, chunkSize) -> Data in
                                     return try Data.readChunk(of: chunkSize, from: self.archiveFile)
                                    }, consumer: { (data) in
@@ -167,32 +162,12 @@ extension Archive {
         return centralDirectory
     }
 
-    func writeEndOfCentralDirectory(centralDirectoryStructure: CentralDirectoryStructure,
-                                    startOfCentralDirectory: UInt64,
+    func writeEndOfCentralDirectory(startOfCentralDirectory: UInt64,
                                     startOfEndOfCentralDirectory: UInt64,
-                                    operation: ModifyOperation) throws -> EndOfCentralDirectoryStructure {
+                                    entryCount updatedNumberOfEntries: UInt64) throws -> EndOfCentralDirectoryStructure {
         var record = self.endOfCentralDirectoryRecord
-        let sizeOfCD = self.sizeOfCentralDirectory
-        let numberOfTotalEntries = self.totalNumberOfEntriesInCentralDirectory
-        let countChange = operation.rawValue
-        var dataLength = centralDirectoryStructure.extraFieldLength
-        dataLength += centralDirectoryStructure.fileNameLength
-        dataLength += centralDirectoryStructure.fileCommentLength
-        let cdDataLengthChange = countChange * (Int(dataLength) + CentralDirectoryStructure.size)
-        let (updatedSizeOfCD, updatedNumberOfEntries): (UInt64, UInt64) = try {
-            switch operation {
-            case .add:
-                guard .max - sizeOfCD >= cdDataLengthChange else {
-                    throw ArchiveError.invalidCentralDirectorySize
-                }
-                guard .max - numberOfTotalEntries >= countChange else {
-                    throw ArchiveError.invalidCentralDirectoryEntryCount
-                }
-                return (sizeOfCD + UInt64(cdDataLengthChange), numberOfTotalEntries + UInt64(countChange))
-            case .remove:
-                return (sizeOfCD - UInt64(-cdDataLengthChange), numberOfTotalEntries - UInt64(-countChange))
-            }
-        }()
+        guard startOfEndOfCentralDirectory >= startOfCentralDirectory else { throw ArchiveError.invalidCentralDirectorySize }
+        let updatedSizeOfCD = startOfEndOfCentralDirectory - startOfCentralDirectory
         let sizeOfCDForEOCD = updatedSizeOfCD >= maxSizeOfCentralDirectory
             ? UInt32.max
             : UInt32(updatedSizeOfCD)

@@ -125,20 +125,6 @@ extension Entry.ZIP64ExtendedInformation {
         self.diskNumberStart = value(of: .diskNumberStart)
     }
 
-    init?(zip64ExtendedInformation: Entry.ZIP64ExtendedInformation?, offset: UInt64) {
-        // Only used when removing entry, if no ZIP64 extended information exists,
-        // then this information will not be newly added either
-        guard let existingInfo = zip64ExtendedInformation else { return nil }
-        relativeOffsetOfLocalHeader = offset >= maxOffsetOfLocalFileHeader ? offset : 0
-        uncompressedSize = existingInfo.uncompressedSize
-        compressedSize = existingInfo.compressedSize
-        diskNumberStart = existingInfo.diskNumberStart
-        let tempDataSize = [relativeOffsetOfLocalHeader, uncompressedSize, compressedSize]
-            .filter { $0 != 0 }
-            .reduce(UInt16(0), { $0 + UInt16(MemoryLayout.size(ofValue: $1))})
-        dataSize = tempDataSize + (diskNumberStart > 0 ? UInt16(MemoryLayout.size(ofValue: diskNumberStart)) : 0)
-        if dataSize == 0 { return nil }
-    }
 
     static func scanForZIP64Field(in data: Data, fields: [Field]) -> Entry.ZIP64ExtendedInformation? {
         guard data.isEmpty == false else { return nil }

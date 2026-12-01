@@ -48,6 +48,10 @@ extension Archive {
 }
 
 extension Archive.ZIP64EndOfCentralDirectoryRecord {
+    var hasExtensibleData: Bool {
+        sizeOfZIP64EndOfCentralDirectoryRecord > UInt64(Self.size - MemoryLayout<UInt32>.size - MemoryLayout<UInt64>.size)
+    }
+
     var data: Data {
         var zip64EOCDRecordSignature = self.zip64EOCDRecordSignature
         var sizeOfZIP64EOCDRecord = self.sizeOfZIP64EndOfCentralDirectoryRecord

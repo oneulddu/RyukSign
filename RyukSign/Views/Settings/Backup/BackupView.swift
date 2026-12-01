@@ -13,12 +13,12 @@ struct BackupView: View {
 	@State private var _isWorking = false
 	@State private var _showRestorePassword = false
 	@State private var _password = ""
-	@State private var _pendingImportURL: URL?
+	@State private var _pendingImport: StagedBackup?
+	@State private var _operation: Task<Void, Never>?
 	@State private var _archive: BackupArchive?
 	@State private var _showExportPicker = false
 	@State private var _pendingExport: (components: BackupComponents, password: String)?
-	@State private var _pendingSummary: BackupRestoreSummary?
-	@State private var _pendingRestoreError: String?
+	@State private var _pendingRestore: (BackupInspection, Set<BackupItemID>)?
 
 	// MARK: Body
 	var body: some View {
@@ -38,12 +38,17 @@ struct BackupView: View {
 				Button {
 					DocumentPicker.open([.ryukBackup], folder: .backups) { urls in
 						guard let url = urls.first else { return }
-						_pendingImportURL = url
-						_password = ""
-						if BackupCrypto.isEncrypted(url) {
-							_showRestorePassword = true
-						} else {
-							_openBackup()
+						do {
+							let staged = try StagedBackup(copying: url)
+							_pendingImport = staged
+							_password = ""
+							if BackupCrypto.isEncrypted(staged.url) {
+								_showRestorePassword = true
+							} else {
+								_openBackup()
+							}
+						} catch {
+							Toast.error(error.localizedDescription)
 						}
 					}
 				} label: {
@@ -68,35 +73,22 @@ struct BackupView: View {
 				onConfirm: { _pendingExport = ($0, $1) }
 			)
 		}
-		.sheet(item: $_archive, onDismiss: _presentRestoreComplete) { archive in
-			BackupComponentsView(
-				title: .localized("Restore from Backup"),
-				confirmTitle: .localized("Restore"),
-				available: archive.contents,
-				counts: _archiveCounts(archive),
-				detail: .localized(
-					"Created %@ · RyukSign %@",
-					arguments: archive.manifest.createdAt.formatted(date: .abbreviated, time: .shortened),
-					archive.manifest.appVersion
-				),
-				footer: .localized("Nothing is deleted. Anything already here is skipped."),
-				onConfirm: { components, _ in
-					_pendingSummary = nil
-					_pendingRestoreError = nil
-					do {
-						_pendingSummary = try BackupManager.shared.restore(archive, components: components)
-					} catch {
-						_pendingRestoreError = error.localizedDescription
-					}
-				}
-			)
+		.sheet(item: $_archive, onDismiss: _runRestore) { archive in
+			RestorePreviewView(inspection: archive) { selected in
+				_pendingRestore = (archive, selected)
+			}
 		}
 		.alert(.localized("Backup Password"), isPresented: $_showRestorePassword) {
 			SecureField(.localized("Password"), text: $_password)
-			Button(.localized("Cancel"), role: .cancel) {}
+			Button(.localized("Cancel"), role: .cancel) { _pendingImport = nil; _password = "" }
 			Button(.localized("Continue")) { _openBackup() }
 		} message: {
 			Text(.localized("Enter the password this backup was encrypted with."))
+		}
+		.onDisappear {
+			_operation?.cancel()
+			_pendingImport = nil
+			_password = ""
 		}
 	}
 
@@ -118,17 +110,11 @@ struct BackupView: View {
 		}
 	}
 
-	private func _archiveCounts(_ archive: BackupArchive) -> [BackupComponents: Int] {
-		BackupComponents.ordered.reduce(into: [:]) { result, component in
-			result[component] = archive.manifest.count(of: component)
-		}
-	}
-
 	private func _runExport() {
 		guard let pending = _pendingExport else { return }
 		_pendingExport = nil
 		_isWorking = true
-		Task {
+		_operation = Task {
 			do {
 				let url = try await BackupManager.shared.makeBackup(
 					password: pending.password,
@@ -136,21 +122,24 @@ struct BackupView: View {
 				)
 				_isWorking = false
 				Toast.success(.localized("Backup created"))
-				DocumentPicker.export([url])
+				DocumentPicker.export([url]) { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 			} catch {
 				_isWorking = false
-				Toast.error(error.localizedDescription)
+				if !Task.isCancelled { Toast.error(error.localizedDescription) }
 			}
 		}
 	}
 
 	private func _openBackup() {
-		guard let url = _pendingImportURL else { return }
+		guard let staged = _pendingImport else { return }
+		_pendingImport = nil
 		let password = _password
+		_password = ""
 		_isWorking = true
-		Task {
+		_operation = Task {
 			do {
-				let archive = try await BackupManager.shared.open(url, password: password)
+				let archive = try await BackupManager.shared.open(staged, password: password)
+				try Task.checkCancellation()
 				_isWorking = false
 				guard !archive.contents.isEmpty else {
 					Toast.error(.localized("This backup is empty."))
@@ -159,20 +148,27 @@ struct BackupView: View {
 				_archive = archive
 			} catch {
 				_isWorking = false
-				Toast.error(error.localizedDescription)
+				if !Task.isCancelled { Toast.error(error.localizedDescription) }
 			}
 		}
 	}
 
-	private func _presentRestoreComplete() {
-		if let error = _pendingRestoreError {
-			_pendingRestoreError = nil
-			Toast.error(error)
-			return
+	private func _runRestore() {
+		guard let (archive, selected) = _pendingRestore else { return }
+		_pendingRestore = nil
+		_isWorking = true
+		_operation = Task {
+			defer { _isWorking = false }
+			do {
+				let summary = try await BackupManager.shared.restore(archive, selected: selected)
+				if !Task.isCancelled { _presentRestoreComplete(summary) }
+			} catch {
+				if !Task.isCancelled { Toast.error(error.localizedDescription) }
+			}
 		}
-		guard let summary = _pendingSummary else { return }
-		_pendingSummary = nil
+	}
 
+	private func _presentRestoreComplete(_ summary: BackupRestoreSummary) {
 		let needsRestart = !summary.restored.intersection([.settings, .certificates]).isEmpty
 		let message = needsRestart
 			? summary.lines.joined(separator: "\n") + "\n\n" + .localized("RyukSign will restart to apply the backup.")

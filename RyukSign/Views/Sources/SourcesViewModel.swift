@@ -13,26 +13,86 @@ import NimbleJSON
 import OSLog
 
 // MARK: - Class
+enum SourceObservation {
+	case verifiedPublic(ASRepository, [URL])
+	case deniedOrAuthenticated
+}
+
 final class SourcesViewModel: ObservableObject {
 	static let shared = SourcesViewModel()
 
 	typealias RepositoryDataHandler = Result<ASRepository, Error>
 
-	private let _dataService = NBFetchService()
-
 	/// `true` when no load is in progress (idle).
 	@Published var isFinished = true
 	@Published var sources: [AltSource: ASRepository] = [:]
+	/// Sources whose latest fetch failed; their entry in `sources`, if any, is a stale snapshot.
+	@MainActor private(set) var failedSources: Set<AltSource> = []
 
 	/// The single in-flight load. All loads are serialized through this.
-	private var currentFetchTask: Task<Void, Never>?
+	private var currentFetchTask: Task<Bool, Never>?
+	typealias Settled = @MainActor ([AltSource: SourceObservation]) async -> Bool
+	typealias Check = (deny: @MainActor (AltSource) -> Void, classificationFailed: @MainActor () -> Void, settle: Settled)
+	var beginCheck: (@MainActor () -> Check)?
+	private var activeKey: Set<String>?
+	private var activeForced = false
+	private var publicRevision: UInt64 = 0
+	private var sequence: UInt64 = 0
+	private var evidence: [AltSource: (sequence: UInt64, observation: SourceObservation)] = [:]
 	/// Source URLs of the last completed load; skips re-fetching an identical set.
 	private var lastLoadedKey: Set<String>?
 	private var backgroundTaskManager: BackgroundTaskManager?
 	// Context of successfully loaded premium data; credentials never leave memory.
-	private var premiumHeaders: [AltSource: [String: String]] = [:]
-	private var premiumGeneration = 0
+	private var privateContexts: [AltSource: RepositoryAttempt.Access] = [:]
+	private var privateCatalogs = Set<AltSource>()
 	private var premiumObserver: AnyCancellable?
+	private var repositoryObserver: AnyCancellable?
+
+	@MainActor static func sourceRequests(_ url: URL) throws -> RepositoryRequests {
+		try RepositoryProvider.validateSource(url)
+		shared.observeAuthentication()
+		if let kind = PremiumAuthority.normal(url) {
+			let headers = RyukSignAPI.authHeaders(for: url)
+			return try RepositoryRequests(primary: RepositoryAttempt(RyukSignAPI.catalogURL(for: url), access: .premium(headers["ryukSignUUID"], kind), headers: headers, cacheable: false))
+		}
+		return try RepositoryProvider.requests(for: url)
+	}
+
+	static func listing(_ listing: ASRepository.App, matches app: ASRepository.App, at url: URL) -> Bool {
+		let sameApp = app.id.map { listing.id == $0 } ?? (listing.uuid == app.uuid)
+		return sameApp && (listing.currentDownloadUrl == url || listing.versions?.contains { $0.downloadURL == url } == true)
+	}
+
+	@MainActor func hasLiveListing(for app: ASRepository.App, downloadURL: URL) -> Bool {
+		requiresFreshDownload(for: app, downloadURL: downloadURL) != nil
+	}
+
+	@MainActor func anonymousCatalog(for app: ASRepository.App) -> (AltSource, ASRepository, [URL])? {
+		guard let id = app.sourceIdentifier else { return nil }
+		for (row, repo) in sources where row.identifier == id {
+			if case let .verifiedPublic(current, path) = Self.shared.evidence[row]?.observation, path.first == row.sourceURL,
+			   hasCurrentAuthentication(row), repo.apps.contains(where: { $0.uuid == app.uuid }),
+			   current.apps.contains(where: { $0.uuid == app.uuid || ($0.id != nil && $0.id == app.id && $0.name == app.name) }) {
+				return (row, current, path)
+			}
+		}
+		return nil
+	}
+
+	@MainActor func verifiedListing(where matches: (AltSource) -> Bool) -> (AltSource, ASRepository, [URL])? {
+		for (row, value) in Self.shared.evidence where matches(row) {
+			if case let .verifiedPublic(repo,path) = value.observation { return (row,repo,path) }
+		}
+		return nil
+	}
+
+	/// Nil means the requested asset no longer belongs to this source.
+	@MainActor func requiresFreshDownload(for app: ASRepository.App, downloadURL: URL) -> Bool? {
+		guard let sourceID = app.sourceIdentifier, let source = sources.first(where: { source, repo in
+			source.identifier == sourceID && repo.apps.contains { Self.listing($0, matches: app, at: downloadURL) }
+		})?.key else { return nil }
+		return privateCatalogs.contains(source)
+	}
 
 	@MainActor
 	private func repository(_ repository: ASRepository, attributedTo source: AltSource) -> ASRepository {
@@ -45,15 +105,17 @@ final class SourcesViewModel: ObservableObject {
 
 	@MainActor
 	private func hasCurrentAuthentication(_ source: AltSource) -> Bool {
-		guard let url = source.sourceURL, RyukSignAPI.isPremiumSource(url) else { return premiumHeaders[source] == nil }
-		return premiumHeaders[source] == RyukSignAPI.authHeaders(for: url)
+		guard let url = source.sourceURL, let requests = try? Self.sourceRequests(url) else { return false }
+		return (privateContexts[source] ?? .anonymous) == requests.primary.access
 	}
 
 	@MainActor
 	private func publish(_ working: inout [AltSource: ASRepository]) {
 		// Authentication can change during any cache/network await, including another batch.
 		working = working.filter { hasCurrentAuthentication($0.key) }
-		premiumHeaders = premiumHeaders.filter { working[$0.key] != nil }
+		privateContexts = privateContexts.filter { working[$0.key] != nil }
+		privateCatalogs.formIntersection(working.keys)
+		failedSources = failedSources.filter { $0.sourceURL != nil }
 		sources = working
 	}
 
@@ -76,18 +138,31 @@ final class SourcesViewModel: ObservableObject {
 	}
 
 	@MainActor
-	func fetchSources(_ sourcesArray: [AltSource], refresh: Bool = false, batchSize: Int = 4) async {
+	private func observeAuthentication() {
 		if premiumObserver == nil {
-			premiumObserver = PremiumManager.shared.$isActive.removeDuplicates().dropFirst().sink { [weak self] active in
-				guard let self, !active else { return }
-				// Reset can unregister the host without rotating the device credential.
-				self.premiumGeneration += 1
-				self.sources = self.sources.filter { self.premiumHeaders[$0.key] == nil }
-				self.premiumHeaders.removeAll()
-				self.lastLoadedKey = nil
+			premiumObserver = NotificationCenter.default.publisher(for: PremiumAuthority.didChange).sink { [weak self] _ in
+				guard let self else { return }
+				self.sources = self.sources.filter { source, _ in
+					if case .premium = self.privateContexts[source] { return false }
+					return true
+				}
+				self.privateContexts = self.privateContexts.filter { self.sources[$0.key] != nil }
+				self.invalidateFetchKey()
 			}
 		}
-		// Discard another account's data before waiting for an older request to finish.
+		if repositoryObserver == nil {
+			repositoryObserver = NotificationCenter.default.publisher(for: RepositoryProvider.didChange).sink { [weak self] _ in
+				guard let self else { return }
+				self.invalidateFetchKey()
+				var current = self.sources
+				self.publish(&current)
+				Task { await self.fetchSources(Storage.shared.getSources(), refresh: true) }
+			}
+		}
+	}
+
+	@MainActor func fetchSources(_ sourcesArray: [AltSource], refresh: Bool = false, batchSize: Int = 4) async {
+		observeAuthentication()
 		var visible = sources
 		publish(&visible)
 		let newKey = key(for: sourcesArray)
@@ -95,7 +170,9 @@ final class SourcesViewModel: ObservableObject {
 		// Coalesce: wait out any in-flight load. The task self-clears in its own
 		// defer so awaiters exit instead of busy-spinning the main actor (0x8BADF00D).
 		while let running = currentFetchTask {
-			await running.value
+			let equivalent = activeKey == newKey && (!refresh || activeForced)
+			_ = await running.value
+			if equivalent, sourcesArray.allSatisfy(hasCurrentAuthentication) { return }
 		}
 
 		// Same source set already loaded — skip (pull-to-refresh bypasses this).
@@ -104,18 +181,26 @@ final class SourcesViewModel: ObservableObject {
 		}
 
 		let task = Task {
-			defer { self.currentFetchTask = nil }
-			await self._performFetch(sourcesArray, key: newKey, force: refresh, batchSize: batchSize)
+			defer { self.currentFetchTask = nil; self.activeKey = nil }
+			return await self._performFetch(sourcesArray, key: newKey, force: refresh, batchSize: batchSize)
 		}
 		currentFetchTask = task
-		await task.value
+		activeKey = newKey
+		activeForced = refresh
+		_ = await task.value
 	}
 
 	@MainActor
-	private func _performFetch(_ sourcesArray: [AltSource], key: Set<String>, force: Bool, batchSize: Int) async {
+	private func _performFetch(_ sourcesArray: [AltSource], key: Set<String>, force: Bool, batchSize: Int, backgroundRefresh: Bool = false) async -> Bool {
 		isFinished = false
+		let check = beginCheck?()
+		let owner = Self.shared
+		let revision = owner.publicRevision
+		owner.sequence += 1
+		let sequence = owner.sequence
+		var observations = [AltSource: SourceObservation]()
 
-		if backgroundTaskManager == nil {
+		if !backgroundRefresh, backgroundTaskManager == nil {
 			backgroundTaskManager = BackgroundTaskManager(
 				taskName: "SourcesViewModel",
 				expirationTitle: "Loading repositories",
@@ -134,9 +219,10 @@ final class SourcesViewModel: ObservableObject {
 		// Read CoreData (AltSource) fields on the main actor — it's not thread-safe.
 		struct FetchItem {
 			let source: AltSource
-			let url: URL
-			let headers: [String: String]
-			let isPremium: Bool
+			let endpoint: URL
+			let requests: RepositoryRequests
+			var url: URL { requests.primary.request.url! }
+			var canUseCache: Bool { requests.primary.isCacheable }
 			var cachedAt: Date?
 		}
 
@@ -145,21 +231,15 @@ final class SourcesViewModel: ObservableObject {
 				Logger.misc.error("Source has no URL: \(source.name ?? "Unknown", privacy: .public)")
 				return nil
 			}
-			return FetchItem(
-				source: source,
-				url: RyukSignAPI.catalogURL(for: url),
-				headers: RyukSignAPI.authHeaders(for: url),
-				isPremium: RyukSignAPI.isPremiumSource(url)
-			)
+			guard let requests = try? Self.sourceRequests(url) else { return nil }
+			return FetchItem(source: source, endpoint: url, requests: requests)
 		}
 
 		Logger.misc.info("fetchSources START: \(items.count, privacy: .public) sources")
 
-		let service = _dataService
-		let generation = premiumGeneration
 		// Publish into a working copy cumulatively so `sources` is never blanked mid-load.
 		var working: [AltSource: ASRepository] = [:]
-		let cacheEnabled = SourceCache.isEnabled
+		let cacheEnabled = !backgroundRefresh && SourceCache.isEnabled
 		for item in items {
 			working[item.source] = sources[item.source]
 		}
@@ -168,7 +248,7 @@ final class SourcesViewModel: ObservableObject {
 		if cacheEnabled {
 			// Small sources shouldn't wait on huge catalogs.
 			await withTaskGroup(of: (index: Int, date: Date, repo: ASRepository)?.self) { group in
-				for (index, item) in items.enumerated() where !item.isPremium {
+				for (index, item) in items.enumerated() where item.canUseCache {
 					let url = item.url
 					group.addTask(priority: .userInitiated) {
 						guard let hit = SourceCache.data(for: url),
@@ -192,69 +272,129 @@ final class SourcesViewModel: ObservableObject {
 
 		if cacheEnabled {
 			items = items.filter { item in
-				item.isPremium || force || item.cachedAt.map(SourceCache.isStale) ?? true
+				!item.canUseCache || force || item.cachedAt.map(SourceCache.isStale) ?? true
 			}
 		}
 
 		for startIndex in stride(from: 0, to: items.count, by: batchSize) {
+			guard !Task.isCancelled else { return false }
 			let endIndex = min(startIndex + batchSize, items.count)
 			let batch = Array(items[startIndex..<endIndex])
 
 			// Child tasks touch only Sendable values, never the NSManagedObject.
-			let fetched: [(Int, ASRepository?)] = await withTaskGroup(of: (Int, ASRepository?).self) { group in
+			await withTaskGroup(of: (Int, ASRepository?, RepositoryAttempt?, [URL]?, RepositoryRequests.Failure?).self) { group in
 				for (offset, item) in batch.enumerated() {
 					let globalIndex = startIndex + offset
 					let url = item.url
-					let headers = item.headers
-					let isPremium = item.isPremium
-					let cacheURL = cacheEnabled && !isPremium ? url : nil
+					let requests = item.requests
+					let cacheURL = cacheEnabled && item.canUseCache ? url : nil
 
+					let deny: @MainActor (RepositoryRequests.Rejection) -> Void = { denial in
+						guard let original = item.source.sourceURL, self.isCurrent(requests.context, for: original),
+							  denial.revokes(privateSnapshot: self.privateCatalogs.contains(item.source)) else { return }
+						self.sources.removeValue(forKey: item.source)
+						self.privateContexts.removeValue(forKey: item.source)
+						self.privateCatalogs.remove(item.source)
+					}
 					group.addTask {
-						let repo: ASRepository? = await withCheckedContinuation { continuation in
-							service.fetch(from: url, headers: headers, onData: { data in
+						do {
+							let result = try await requests.fetch(ASRepository.self, onDenial: deny, onData: { data in
 								if let cacheURL { SourceCache.store(data, for: cacheURL) }
-							}) { (result: RepositoryDataHandler) in
-								switch result {
-								case .success(let repo):
-									continuation.resume(returning: repo)
-								case .failure(let error):
-									Logger.misc.error("Source fetch FAILED\(isPremium ? " [PREMIUM]" : "", privacy: .public) \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
-									continuation.resume(returning: nil)
-								}
-							}
+							})
+							return (globalIndex, result.value, result.attempt, result.anonymousPath, nil)
+						} catch {
+							Logger.misc.error("Source fetch failed for \(url.host ?? "", privacy: .public)")
+							return (globalIndex, nil, nil, nil, error as? RepositoryRequests.Failure)
 						}
-						return (globalIndex, repo)
 					}
 				}
 
-				var collected: [(Int, ASRepository?)] = []
-				for await pair in group {
-					collected.append(pair)
-				}
-				return collected
-			}
-
-			working = sources
-			for (idx, repo) in fetched {
-				let item = items[idx]
-				if item.isPremium {
-					guard generation == premiumGeneration,
-						let url = item.source.sourceURL, RyukSignAPI.isPremiumSource(url),
-						RyukSignAPI.authHeaders(for: url) == item.headers else {
+				for await (idx, repo, attempt, hops, failure) in group {
+					working = sources
+					let item = items[idx]
+					guard let url = item.source.sourceURL, url == item.endpoint, isCurrent(item.requests.context, for: url) else {
 						working.removeValue(forKey: item.source)
-						premiumHeaders.removeValue(forKey: item.source)
+						privateContexts.removeValue(forKey: item.source)
+						failedSources.remove(item.source)
+						publish(&working)
 						continue
 					}
-					if repo != nil { premiumHeaders[item.source] = item.headers }
-				}
-				if let repo {
-					working[item.source] = repository(repo, attributedTo: item.source)
+					if repo == nil { failedSources.insert(item.source) } else { failedSources.remove(item.source) }
+					let outcome: SourceObservation
+					if let repo, let attempt {
+						let listing = repository(repo, attributedTo: item.source)
+						privateContexts[item.source] = item.requests.primary.access
+						if attempt.isAuthenticated { privateCatalogs.insert(item.source) } else { privateCatalogs.remove(item.source) }
+						working[item.source] = listing
+						if attempt.authoritative, let hops {
+							guard !Task.isCancelled else { continue }
+							guard let policy = try? PublicCatalog.committed() else {
+								if revision == owner.publicRevision {
+									owner.invalidateFetchKey()
+									check?.classificationFailed()
+								}
+								publish(&working)
+								continue
+							}
+							let path = [url] + hops
+							outcome = policy.verifies(item.source, repository: repo, path: path) ? .verifiedPublic(listing, path) : .deniedOrAuthenticated
+						} else { outcome = .deniedOrAuthenticated }
+					} else if let failure {
+						do {
+							guard let observation = try Self.failedObservation(failure, configured: url) else { continue }
+							outcome = observation
+						} catch {
+							if revision == owner.publicRevision { owner.invalidateFetchKey(); check?.classificationFailed() }
+							continue
+						}
+					} else { continue }
+					if revision == owner.publicRevision, sequence >= (owner.evidence[item.source]?.sequence ?? 0) {
+						owner.evidence[item.source] = (sequence, outcome)
+						observations[item.source] = outcome
+						if case .deniedOrAuthenticated = outcome { check?.deny(item.source) }
+					}
+					publish(&working)
 				}
 			}
-
-			publish(&working)
 		}
 
 		Logger.misc.info("fetchSources DONE: \(working.count, privacy: .public)/\(items.count, privacy: .public) loaded")
+		guard !Task.isCancelled, !items.isEmpty || sourcesArray.isEmpty else { return false }
+		return await check?.settle(observations.filter { owner.evidence[$0.key]?.sequence == sequence }) ?? false
 	}
+
+	@MainActor static func failedObservation(_ failure: RepositoryRequests.Failure, configured: URL) throws -> SourceObservation? {
+		guard !failure.deniesPublication, let hops = failure.observedPath else { return .deniedOrAuthenticated }
+		return try PublicCatalog.committed().publicPath([configured] + hops) ? nil : .deniedOrAuthenticated
+	}
+
+	@MainActor func backgroundCheck(_ rows: [AltSource], begin: @escaping @MainActor () -> Check) async -> Bool {
+		let endpoints = key(for: rows)
+		if activeForced, let activeKey, endpoints.isSubset(of: activeKey), let running = currentFetchTask {
+			return await running.value
+		}
+		let worker = SourcesViewModel()
+		worker.beginCheck = begin
+		return await worker._performFetch(rows, key: endpoints, force: true, batchSize: 4, backgroundRefresh: true)
+	}
+
+	@MainActor func invalidateFetchKey(clearProvenance: Bool = true) {
+		if clearProvenance {
+			Self.shared.publicRevision += 1
+			Self.shared.evidence.removeAll()
+		}
+		activeKey = nil
+		lastLoadedKey = nil
+	}
+
+	@MainActor func isCurrent(_ context: RepositoryRequests.Context, for url: URL) -> Bool {
+		(try? Self.sourceRequests(url).context) == context
+	}
+}
+
+struct CatalogFetch {
+	let url: URL
+	let data: ASRepository
+	let context: RepositoryRequests.Context
+	@MainActor var isCurrent: Bool { SourcesViewModel.shared.isCurrent(context, for: url) }
 }

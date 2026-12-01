@@ -32,10 +32,11 @@ struct ResetView: View {
 	static func resetAlert(
 		title: String,
 		message: String = "",
-		action: @escaping () -> Void
+		action: @escaping () throws -> Void
 	) {
 		DestructiveConfirm.present(title: title, message: message) {
-			action()
+			do { try action() }
+			catch { Toast.error(error.localizedDescription, duration: .sticky); return }
 			UIApplication.shared.suspendAndReopen()
 		}
 	}
@@ -71,7 +72,7 @@ extension ResetView {
 					title: .localized("Reset Sources"),
 					message: Storage.shared.countContent(for: AltSource.self)
 				) {
-					Self.resetSources()
+					try Self.resetSources()
 				}
 			}
 			
@@ -116,6 +117,9 @@ extension ResetView {
 	@ViewBuilder
 	private func _all() -> some View {
 		Section {
+			Button("Reset Onboarding", systemImage: "arrow.counterclockwise") {
+				UserDefaults.standard.set(OnboardingState.replay.rawValue, forKey: OnboardingState.key)
+			}
 			Button(.localized("Reset Settings"), systemImage: "xmark.octagon") {
 				Self.resetAlert(title: .localized("Reset Settings")) {
 					Self.resetUserDefaults()
@@ -124,7 +128,7 @@ extension ResetView {
 			
 			Button(.localized("Reset All"), systemImage: "xmark.octagon") {
 				Self.resetAlert(title: .localized("Reset All")) {
-					Self.resetAll()
+					try Self.resetAll()
 				}
 			}
 		}
@@ -151,17 +155,19 @@ extension ResetView {
 		}
 	}
 	
-	static func resetSources() {
-		Storage.shared.clearContext(request: AltSource.fetchRequest())
+	static func resetSources() throws {
+		try Storage.shared.resetSources(verifiedOnly: false)
 	}
 	
 	static func deleteSignedApps() {
 		Storage.shared.clearContext(request: Signed.fetchRequest())
+		NotificationCenter.default.post(name: .init("RyukSign.localPublicationReset"), object: nil)
 		try? FileManager.default.removeFileIfNeeded(at: FileManager.default.signed)
 	}
 	
 	static func deleteImportedApps() {
 		Storage.shared.clearContext(request: Imported.fetchRequest())
+		NotificationCenter.default.post(name: .init("RyukSign.localPublicationReset"), object: nil)
 		try? FileManager.default.removeFileIfNeeded(at: FileManager.default.unsigned)
 	}
 
@@ -170,19 +176,28 @@ extension ResetView {
 	}
 	
 	static func resetCertificates(resetAll: Bool = false) {
-		if !resetAll { UserDefaults.standard.set(0, forKey: "feather.selectedCert") }
+		if !resetAll {
+			UserDefaults.standard.set(0, forKey: Storage.selectedCertIndexKey)
+			UserDefaults.standard.removeObject(forKey: Storage.selectedCertUUIDKey)
+			UserDefaults.standard.set(-1, forKey: Storage.selfUpdateCertIndexKey)
+			UserDefaults.standard.removeObject(forKey: Storage.selfUpdateCertUUIDKey)
+		}
 		Storage.shared.clearContext(request: CertificatePair.fetchRequest())
 		try? FileManager.default.removeFileIfNeeded(at: FileManager.default.certificates)
 	}
 	
-	static func resetUserDefaults() {
+	@MainActor static func resetUserDefaults() {
+		PublicationConsent.shared.reset()
 		UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier!)
+		AppUpdateChecker.shared.reloadPreferences()
+		UserDefaults.standard.set(OnboardingState.complete.rawValue, forKey: OnboardingState.key)
+		NotificationCenter.default.post(name: .init("RyukSign.localPublicationReset"), object: nil)
 	}
 	
-	static func resetAll() {
+	@MainActor static func resetAll() throws {
 		clearWorkCache()
 		clearNetworkCache()
-		resetSources()
+		try resetSources()
 		deleteSignedApps()
 		deleteImportedApps()
 		resetTweaks()

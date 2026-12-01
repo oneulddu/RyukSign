@@ -21,7 +21,7 @@ struct TweakRowLabel: View {
 			if v.components.count > 1 {
 				parts.append(.localized("%lld files", arguments: v.components.count))
 			}
-			parts.append(v.fileSize.formattedFileSize)
+			parts.append(v.componentSize.bytes.formattedFileSize)
 		}
 		if tweak.versions.count > 1 {
 			parts.append(.localized("%lld versions", arguments: tweak.versions.count))

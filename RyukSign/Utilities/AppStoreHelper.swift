@@ -6,128 +6,50 @@
 //
 
 import Foundation
+#if canImport(UIKit)
 import UIKit
+import NimbleExtensions
+#endif
 
-struct AppStoreHelper {
-
-	// MARK: - Response Models
-
-	struct AppStoreResponse: Codable {
-		let resultCount: Int
-		let results: [AppStoreApp]
+enum AppStoreHelper {
+	static func link(trackId: Int64, country: String) -> URL? {
+		guard trackId > 0 else { return nil }
+		return URL(string: "https://apps.apple.com/\(AppStoreCatalogService.storefront(country))/app/id\(trackId)")
 	}
 
-	struct AppStoreApp: Codable {
-		let trackName: String
-		let trackViewUrl: String
-		let bundleId: String
+	static func lookupLink(_ apps: [CatalogApp], bundleId: String, country: String) -> URL? {
+		guard !bundleId.isEmpty,
+		      let app = apps.first(where: { $0.bundleId == bundleId && $0.trackId > 0 }) else { return nil }
+		return link(trackId: app.trackId, country: country)
 	}
 
-	// MARK: - Public Methods
-
-	/// Opens the App Store page for the given bundle ID.
-	static func openAppStore(for bundleId: String, completion: @escaping (Result<Void, AppStoreError>) -> Void) {
-		fetchAppStoreURL(for: bundleId) { result in
-			DispatchQueue.main.async {
-				switch result {
-				case .success(let urlString):
-					guard let url = URL(string: urlString) else {
-						completion(.failure(.invalidURL))
-						return
-					}
-
-					UIApplication.shared.open(url) { success in
-						if success {
-							completion(.success(()))
-						} else {
-							completion(.failure(.failedToOpen))
+	#if canImport(UIKit)
+	@MainActor static func openAppStore(for bundleId: String) {
+		Task {
+			let country = AppStoreCatalogService.storefront()
+			let message: String
+			do {
+				let apps = try await AppStoreCatalogService.apps(.lookup(bundleId), country: country)
+				if let url = lookupLink(apps, bundleId: bundleId, country: country) {
+					Presentation.afterDismiss {
+						UIApplication.shared.open(url, options: [:]) { opened in
+							if !opened { showError(.localized("Failed to open App Store")) }
 						}
 					}
-
-				case .failure(let error):
-					completion(.failure(error))
-				}
-			}
-		}
-	}
-
-	// MARK: - Private Methods
-
-	/// Fetches the App Store URL from the iTunes Search API.
-	private static func fetchAppStoreURL(for bundleId: String, completion: @escaping (Result<String, AppStoreError>) -> Void) {
-		let urlString = "https://itunes.apple.com/lookup?bundleId=\(bundleId)"
-
-		guard let url = URL(string: urlString) else {
-			completion(.failure(.invalidBundleId))
-			return
-		}
-
-		let task = URLSession.shared.dataTask(with: url) { data, response, error in
-			if let error = error {
-				completion(.failure(.networkError(error.localizedDescription)))
-				return
-			}
-
-			guard let data = data else {
-				completion(.failure(.noData))
-				return
-			}
-
-			do {
-				let decoder = JSONDecoder()
-				let appStoreResponse = try decoder.decode(AppStoreResponse.self, from: data)
-
-				if appStoreResponse.resultCount == 0 {
-					completion(.failure(.notFoundOnAppStore))
 					return
 				}
-
-				guard let firstResult = appStoreResponse.results.first else {
-					completion(.failure(.unexpectedResponse))
-					return
-				}
-
-				completion(.success(firstResult.trackViewUrl))
-
+				message = .localized("App not found on App Store")
 			} catch {
-				completion(.failure(.decodingError(error.localizedDescription)))
+				message = .localized("App Store lookup failed")
 			}
-		}
-
-		task.resume()
-	}
-
-	// MARK: - Error Types
-
-	enum AppStoreError: LocalizedError {
-		case invalidBundleId
-		case networkError(String)
-		case noData
-		case notFoundOnAppStore
-		case unexpectedResponse
-		case decodingError(String)
-		case invalidURL
-		case failedToOpen
-
-		var errorDescription: String? {
-			switch self {
-			case .invalidBundleId:
-				return "Invalid bundle identifier"
-			case .networkError(let message):
-				return "Network error: \(message)"
-			case .noData:
-				return "No data received from App Store"
-			case .notFoundOnAppStore:
-				return "App not found on App Store"
-			case .unexpectedResponse:
-				return "Unexpected response from App Store"
-			case .decodingError(let message):
-				return "Failed to decode response: \(message)"
-			case .invalidURL:
-				return "Invalid App Store URL"
-			case .failedToOpen:
-				return "Failed to open App Store"
-			}
+			Presentation.afterDismiss { showError(message) }
 		}
 	}
+
+	@MainActor private static func showError(_ message: String) {
+		guard let presenter = UIApplication.topViewController() else { return }
+		UIAlertController.showAlert(presenter, title: .localized("App Store"), message: message,
+		                            actions: [UIAlertAction(title: .localized("OK"), style: .default)])
+	}
+	#endif
 }

@@ -19,6 +19,7 @@ struct ExtendedTabbarView: View {
     @ObservedObject private var _tweakManager = TweakManager.shared
     @ObservedObject private var _tabPrefs = TabBarPreferences.shared
     @AppStorage("Feather.showSourcesUpdateBadge") private var _showSourcesUpdateBadge: Bool = true
+    @AppStorage("Feather.showLibraryUpdateBadge") private var _showLibraryUpdateBadge: Bool = true
 
     private var _visibleDefaultTabs: [TabEnum] {
         _tabPrefs.visibleTabs
@@ -71,22 +72,32 @@ struct ExtendedTabbarView: View {
 
     private func _badgeCount(for tab: TabEnum) -> Int {
         if tab == .sources && _showSourcesUpdateBadge { return updateChecker.updateCount }
+        if tab == .library && _showLibraryUpdateBadge { return updateChecker.updateCount }
         if tab == .tweaks { return _tweakManager.defaultInjectCount }
         return 0
+    }
+
+    private func _tabLabel(_ tab: TabEnum) -> some View {
+        Label(tab.title, systemImage: tab.icon)
+            .environment(\.symbolVariants, _tabPrefs.usesFilledSymbols ? .fill : .none)
     }
 
     var body: some View {
         TabView(selection: tabSelectionBinding) {
             ForEach(_visibleDefaultTabs.placed, id: \.self) { placed in
-                Tab(placed.tab.title, systemImage: placed.tab.icon, value: TabSelection.main(placed.tab)) {
+                Tab(value: TabSelection.main(placed.tab)) {
                     TabEnum.view(for: placed.tab)
+                } label: {
+                    _tabLabel(placed.tab)
                 }
                 .badge(_badgeCount(for: placed.tab))
             }
 
             ForEach(TabEnum.customizableTabs, id: \.self) { tab in
-                Tab(tab.title, systemImage: tab.icon, value: TabSelection.customizable(tab)) {
+                Tab(value: TabSelection.customizable(tab)) {
                     TabEnum.view(for: tab)
+                } label: {
+                    _tabLabel(tab)
                 }
                 .customizationID("tab.\(tab.rawValue)")
                 .defaultVisibility(.hidden, for: .tabBar)
@@ -116,7 +127,8 @@ struct ExtendedTabbarView: View {
                     }
                     .swipeActions {
                         Button(.localized("Delete"), systemImage: "trash", role: .destructive) {
-                            Storage.shared.deleteSource(for: source)
+                            do { try Storage.shared.deleteSource(for: source) }
+                            catch { Toast.error(error.localizedDescription, duration: .sticky) }
                         }
                     }
                     // The Duo's tab rail renders repo icons as blank tinted circles.

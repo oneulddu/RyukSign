@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AltSourceKit
 import NimbleExtensions
 import NimbleViews
 
@@ -13,6 +14,8 @@ import NimbleViews
 struct LibraryCellView: View {
 	@Environment(\.horizontalSizeClass) private var horizontalSizeClass
 	@Environment(\.editMode) private var editMode
+	@State private var _isEncrypted = false
+	@State private var _isUpdateChoicePresented = false
 
 	var certInfo: Date.ExpirationInfo? {
 		Storage.shared.getCertificate(from: app)?.expiration?.expirationInfo()
@@ -28,6 +31,8 @@ struct LibraryCellView: View {
 	@Binding var selectedAppUUIDs: Set<String>
 	var isHighlighted: Bool = false
 	var update: AppUpdate?
+	/// Updates scope: versions, date, size, notes and both install choices inline.
+	var showsUpdateDetails: Bool = false
 	var onUpdate: ((AppUpdate) -> Void)?
 	var onSelectMore: (() -> Void)?
 	
@@ -64,8 +69,8 @@ struct LibraryCellView: View {
 				.buttonStyle(.borderless)
 			}
 			
-			FRAppIconView(app: app, size: 57)
-			
+			_appIcon
+
 			VStack(alignment: .leading, spacing: 4) {
 				NBTitleWithSubtitleView(
 					title: app.name ?? .localized("Unknown"),
@@ -74,23 +79,18 @@ struct LibraryCellView: View {
 				)
 
 				if let update, let onUpdate, !isEditing {
-					Button {
-						NBHaptic.tap()
-						onUpdate(update)
-					} label: {
-						HStack(spacing: 4) {
-							Image(systemName: "arrow.up.circle.fill")
-							Text(String.localized("Update to %@", arguments: update.best.version))
-						}
-						.font(.caption.weight(.semibold))
-						.foregroundStyle(Color.accentColor)
-						.lineLimit(1)
-					}
-					.buttonStyle(.borderless)
+					LibraryUpdateDetails(
+						app: app,
+						update: update,
+						showsDetails: showsUpdateDetails,
+						onUpdate: onUpdate,
+						onChooseSignedUpdate: { _isUpdateChoicePresented = true }
+					)
 				}
 			}
-			
-			if !isEditing {
+			.frame(maxWidth: _showsDetails ? .infinity : nil, alignment: .leading)
+
+			if !isEditing, !_showsDetails {
 				_buttonActions(for: app)
 			}
 		}
@@ -118,6 +118,64 @@ struct LibraryCellView: View {
 				)
 			}
 		}
+		.task(id: app.uuid) {
+			guard let bundle = Storage.shared.getAppDirectory(for: app) else {
+				_isEncrypted = false
+				return
+			}
+			let status = await Task.detached(priority: .utility) {
+				AppInspector.encryption(of: try? SigningBundleFiles.executable(in: bundle))
+			}.value
+			guard !Task.isCancelled else { return }
+			_isEncrypted = status == .encrypted
+		}
+		.confirmationDialog(
+			.localized("Update Available"),
+			isPresented: $_isUpdateChoicePresented,
+			titleVisibility: .visible,
+			presenting: update
+		) { update in
+			Button(.localized("Download Update")) {
+				onUpdate?(update)
+			}
+			Button(.localized("Install Current Version")) {
+				InstallQueue.shared.enqueue(app)
+			}
+			Button(.localized("Cancel"), role: .cancel) {}
+		} message: { update in
+			Text(String.localized("Installed %@ • Available %@", arguments: update.installedVersion, update.best.version))
+		}
+	}
+
+	private var _showsDetails: Bool {
+		showsUpdateDetails && update != nil && onUpdate != nil
+	}
+
+	/// Encrypted and update badges sit on opposite corners so both stay visible.
+	private var _appIcon: some View {
+		FRAppIconView(app: app, size: 57)
+			.overlay(alignment: .topTrailing) {
+				if update != nil {
+					_iconBadge("arrow.down.circle.fill", tint: .accentColor)
+						.offset(x: 5, y: -5)
+						.accessibilityLabel(Text(.localized("Update Available")))
+				}
+			}
+			.overlay(alignment: .topLeading) {
+				if _isEncrypted {
+					_iconBadge("lock.circle.fill", tint: .orange)
+						.offset(x: -5, y: -5)
+						.accessibilityLabel(Text(.localized("Encrypted")))
+				}
+			}
+	}
+
+	private func _iconBadge(_ systemName: String, tint: Color) -> some View {
+		Image(systemName: systemName)
+			.font(.system(size: 18, weight: .semibold))
+			.symbolRenderingMode(.palette)
+			.foregroundStyle(.white, tint)
+			.background(Circle().fill(Color(.systemBackground)).frame(width: 20, height: 20))
 	}
 
 	// Single row background so highlight and card share one shape/radius.
@@ -181,5 +239,146 @@ extension LibraryCellView {
 			}
 		}
 		.buttonStyle(.borderless)
+	}
+}
+
+// MARK: - Update Details
+/// Observes downloads on its own so only rows with an update redraw on download progress.
+private struct LibraryUpdateDetails: View {
+	@ObservedObject private var _downloads = DownloadManager.shared
+	@State private var _showsNotes = false
+
+	let app: AppInfoPresentable
+	let update: AppUpdate
+	let showsDetails: Bool
+	let onUpdate: (AppUpdate) -> Void
+	let onChooseSignedUpdate: () -> Void
+
+	private var _metadata: String? {
+		let listing = update.best.app
+		let date = listing.currentDate.map { $0.date.formatted(date: .abbreviated, time: .omitted) }
+		let bytes = listing.currentAppVersion?.size.map { Int64(clamping: $0) } ?? listing.size
+		let size = bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+		let parts = [date, size].compactMap { $0 }
+		return parts.isEmpty ? nil : parts.joined(separator: " • ")
+	}
+
+	private var _notes: String? {
+		let listing = update.best.app
+		let notes = (listing.currentAppVersion?.localizedDescription ?? listing.versionDescription)?
+			.trimmingCharacters(in: .whitespacesAndNewlines)
+		return notes?.isEmpty == false ? notes : nil
+	}
+
+	var body: some View {
+		if showsDetails {
+			VStack(alignment: .leading, spacing: 6) {
+				Text(verbatim: "\(update.installedVersion) → \(update.best.version)")
+					.font(.subheadline.weight(.semibold))
+					.foregroundStyle(Color.accentColor)
+				if let metadata = _metadata {
+					Text(verbatim: metadata)
+						.font(.caption)
+						.foregroundStyle(.secondary)
+				}
+				if let notes = _notes {
+					_releaseNotes(notes)
+				}
+				if let download = _downloads.download(for: update) {
+					_progress(download)
+				} else {
+					_actions
+				}
+			}
+		} else if let download = _downloads.download(for: update) {
+			_progress(download)
+		} else {
+			Button {
+				NBHaptic.tap()
+				_choose()
+			} label: {
+				HStack(spacing: 4) {
+					Image(systemName: "arrow.up.circle.fill")
+					Text(String.localized("Update to %@", arguments: update.best.version))
+				}
+				.font(.caption.weight(.semibold))
+				.foregroundStyle(Color.accentColor)
+				.lineLimit(1)
+			}
+			.buttonStyle(.borderless)
+		}
+	}
+
+	private func _choose() {
+		if app.isSigned {
+			onChooseSignedUpdate()
+		} else {
+			onUpdate(update)
+		}
+	}
+
+	private func _releaseNotes(_ notes: String) -> some View {
+		VStack(alignment: .leading, spacing: 4) {
+			Button {
+				withAnimation(.snappy) { _showsNotes.toggle() }
+			} label: {
+				HStack(spacing: 4) {
+					Text(.localized("Release Notes"))
+					Image(systemName: "chevron.down")
+						.rotationEffect(.degrees(_showsNotes ? 0 : -90))
+				}
+				.font(.caption.weight(.semibold))
+			}
+			.buttonStyle(.borderless)
+			.accessibilityValue(Text(_showsNotes ? String.localized("Expanded") : String.localized("Collapsed")))
+
+			if _showsNotes {
+				Text(notes)
+					.font(.caption)
+					.foregroundStyle(.secondary)
+					.fixedSize(horizontal: false, vertical: true)
+			}
+		}
+	}
+
+	private func _progress(_ download: Download) -> some View {
+		HStack(spacing: 8) {
+			DownloadProgressButton(download: download)
+				.accessibilityElement(children: .ignore)
+				.accessibilityLabel(Text(.localized("Cancel Download")))
+				.accessibilityAddTraits(.isButton)
+				.accessibilityAction {
+					if download.canCancel { _downloads.cancelDownload(download) }
+				}
+			Text(String.localized("Downloading %@", arguments: update.best.version))
+				.font(.caption)
+				.foregroundStyle(.secondary)
+		}
+	}
+
+	@ViewBuilder
+	private var _actions: some View {
+		HStack(spacing: 8) {
+			Button {
+				NBHaptic.tap()
+				onUpdate(update)
+			} label: {
+				Text(.localized("Download Update")).lineLimit(1)
+			}
+			.buttonStyle(.borderedProminent)
+
+			if app.isSigned {
+				Button {
+					NBHaptic.tap()
+					InstallQueue.shared.enqueue(app)
+				} label: {
+					Text(.localized("Install Current Version")).lineLimit(1)
+				}
+				.buttonStyle(.bordered)
+			}
+		}
+		.font(.caption.weight(.semibold))
+		.controlSize(.small)
+		.minimumScaleFactor(0.8)
 	}
 }

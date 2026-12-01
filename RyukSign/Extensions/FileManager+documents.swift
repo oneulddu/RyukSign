@@ -6,6 +6,7 @@
 //
 
 import Foundation.NSFileManager
+import ZIPFoundation
 
 extension FileManager {
 	/// Gives apps Signed directory
@@ -101,12 +102,6 @@ extension FileManager {
 
 	/// Best-effort free bytes for an important write here; `nil` if undeterminable (don't block on it).
 	func availableImportantCapacity(at url: URL) -> Int64? {
-		guard
-			let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-			let capacity = values.volumeAvailableCapacityForImportantUsage
-		else {
-			return nil
-		}
-		return capacity
+		ArchiveImportPolicy.availableBytes(at: url)
 	}
 }

@@ -29,14 +29,15 @@ final class AutoSignManager {
 
 	/// One app at a time. Signing is memory heavy and `SigningLog` is a single shared console.
 	func sign(_ app: AppInfoPresentable, installs: Bool) async -> Result<Signed, Error> {
-		await enqueue(app, installs: installs, isCancelled: { false }).value
+		let job = enqueue(app, installs: installs, isCancelled: { false })
+		return await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
 	}
 
 	func enqueue(_ app: AppInfoPresentable, installs: Bool, isCancelled: @escaping @MainActor () -> Bool) -> Task<Result<Signed, Error>, Never> {
 		let previous = _tail
 		let job = Task { () -> Result<Signed, Error> in
 			await previous.value
-			guard !isCancelled() else { return .failure(CancellationError()) }
+			guard !Task.isCancelled, !isCancelled() else { return .failure(CancellationError()) }
 			return await Self._perform(app, installs: installs, isCancelled: isCancelled)
 		}
 
@@ -44,35 +45,22 @@ final class AutoSignManager {
 		return job
 	}
 
-	private static func _perform(_ app: AppInfoPresentable, installs: Bool, isCancelled: @MainActor () -> Bool) async -> Result<Signed, Error> {
+	private static func _perform(_ app: AppInfoPresentable, installs: Bool, isCancelled: @escaping @MainActor () -> Bool) async -> Result<Signed, Error> {
 		let options = Options.batchBase.resolved(for: app)
-		let certificate = _certificate()
+		let certificate = options.signingOption == .default ? _certificate() : nil
 
-		guard options.signingOption != .default || certificate != nil else {
-			return .failure(AutoSignError.noCertificate)
-		}
-
-		let result = await withCheckedContinuation { continuation in
-			FR.signPackageFile(app, using: options, icon: nil, certificate: certificate) {
-				continuation.resume(returning: $0)
+		return await FR.signPackageFile(app, using: options, icon: nil, certificate: certificate,
+										replacesScratchInput: true, isCancelled: isCancelled) { signed in
+			// The unsigned copy only existed to feed the signer.
+			Storage.shared.deleteApp(for: app)
+			if installs {
+				InstallQueue.shared.enqueue(signed)
 			}
 		}
-
-		guard case .success(let signed) = result else { return result }
-		guard !isCancelled() else { return .failure(CancellationError()) }
-
-		// The unsigned copy only existed to feed the signer.
-		Storage.shared.deleteApp(for: app)
-
-		if installs {
-			InstallQueue.shared.enqueue(signed)
-		}
-
-		return result
 	}
 
 	nonisolated private static func _certificate() -> CertificatePair? {
-		Storage.shared.getCertificate(for: UserDefaults.standard.integer(forKey: "feather.selectedCert"))
+		Storage.shared.selectedCertificate()
 	}
 }
 
@@ -99,16 +87,6 @@ extension AutoSignManager {
 			case .sign: "signature"
 			case .install: "square.and.arrow.down.on.square"
 			}
-		}
-	}
-}
-
-enum AutoSignError: LocalizedError {
-	case noCertificate
-
-	var errorDescription: String? {
-		switch self {
-		case .noCertificate: return .localized("Auto sign needs a certificate. Import one in Settings, or turn auto sign off.")
 		}
 	}
 }

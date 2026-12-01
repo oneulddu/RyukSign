@@ -16,9 +16,8 @@ struct BackupComponentsView: View {
 	let confirmTitle: String
 	let available: BackupComponents
 	var counts: [BackupComponents: Int] = [:]
-	var detail: String?
 	let footer: String
-	var passwordFooter: String?
+	let passwordFooter: String
 	let onConfirm: (BackupComponents, String) -> Void
 
 	@State private var _selection: BackupComponents
@@ -29,16 +28,14 @@ struct BackupComponentsView: View {
 		confirmTitle: String,
 		available: BackupComponents,
 		counts: [BackupComponents: Int] = [:],
-		detail: String? = nil,
 		footer: String,
-		passwordFooter: String? = nil,
+		passwordFooter: String,
 		onConfirm: @escaping (BackupComponents, String) -> Void
 	) {
 		self.title = title
 		self.confirmTitle = confirmTitle
 		self.available = available
 		self.counts = counts
-		self.detail = detail
 		self.footer = footer
 		self.passwordFooter = passwordFooter
 		self.onConfirm = onConfirm
@@ -68,20 +65,13 @@ struct BackupComponentsView: View {
 					}
 					.disabled(_selection == available)
 				} footer: {
-					VStack(alignment: .leading, spacing: 6) {
-						if let detail {
-							Text(verbatim: detail)
-						}
-						Text(footer)
-					}
+					Text(footer)
 				}
 
-				if let passwordFooter {
-					NBSection(.localized("Password")) {
-						SecureField(.localized("Password"), text: $_password)
-					} footer: {
-						Text(passwordFooter)
-					}
+				NBSection(.localized("Password")) {
+					SecureField(.localized("Password"), text: $_password)
+				} footer: {
+					Text(passwordFooter)
 				}
 			}
 			.dismissableKeyboard()

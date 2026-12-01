@@ -68,6 +68,7 @@ enum Zsign {
 }
 ''' + handler + r'''
 final class CommitGate {
+    func _logStep(_ step: String) {}
     var _options = Options()
     var appCertificate: CertificatePair? = CertificatePair()
     let movedAppPath = URL(fileURLWithPath: CommandLine.arguments[1])

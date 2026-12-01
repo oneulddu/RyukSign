@@ -98,6 +98,10 @@ struct Options: Codable, Equatable {
 	var removeURLScheme: Bool
 	/// If app should not include a `embedded.mobileprovision` (useful for JB detection)
 	var removeProvisioning: Bool
+	/// Strips embedded Apple Watch companion apps (`Watch/`) before signing
+	var removeWatchApp: Bool
+	/// Merges the app executable's entitlements with the provisioning profile before signing
+	var mergeEntitlements: Bool
 	/// Forcefully rename string files for App name
 	var changeLanguageFilesForCustomDisplayName: Bool
 	/// If tweaks should be injected into all app extensions (PlugIns and Extensions)
@@ -162,6 +166,8 @@ struct Options: Codable, Equatable {
 		ipadFullscreen: false,
 		removeURLScheme: false,
 		removeProvisioning: true,
+		removeWatchApp: false,
+		mergeEntitlements: false,
 		changeLanguageFilesForCustomDisplayName: false,
 		injectIntoExtensions: false,
 		keychainIsolation: false,
@@ -293,6 +299,8 @@ extension Options {
 		ipadFullscreen = try c.decodeIfPresent(Bool.self, forKey: .ipadFullscreen) ?? d.ipadFullscreen
 		removeURLScheme = try c.decodeIfPresent(Bool.self, forKey: .removeURLScheme) ?? d.removeURLScheme
 		removeProvisioning = try c.decodeIfPresent(Bool.self, forKey: .removeProvisioning) ?? d.removeProvisioning
+		removeWatchApp = try c.decodeIfPresent(Bool.self, forKey: .removeWatchApp) ?? d.removeWatchApp
+		mergeEntitlements = try c.decodeIfPresent(Bool.self, forKey: .mergeEntitlements) ?? d.mergeEntitlements
 		changeLanguageFilesForCustomDisplayName = try c.decodeIfPresent(Bool.self, forKey: .changeLanguageFilesForCustomDisplayName) ?? d.changeLanguageFilesForCustomDisplayName
 		injectIntoExtensions = try c.decodeIfPresent(Bool.self, forKey: .injectIntoExtensions) ?? d.injectIntoExtensions
 		keychainIsolation = try c.decodeIfPresent(Bool.self, forKey: .keychainIsolation) ?? d.keychainIsolation

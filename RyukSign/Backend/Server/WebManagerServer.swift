@@ -62,7 +62,7 @@ enum WebManagerRouter {
 		Task { @MainActor in
 			switch dest {
 			case .library:
-				FR.handlePackageFile(url) { result in
+				FR.handlePackageFile(url, policy: .userImport) { result in
 					if case .failure(let error) = result {
 						Logger.misc.error("Transfer import failed: \(error.localizedDescription)")
 					}
@@ -132,7 +132,8 @@ final class WebManagerServer {
 	private var _app: Application?
 	private var _needsShutdown = false
 
-	init(port: Int, auth: Auth?, onReceive: @escaping (String) -> Void) throws {
+	init(port: Int, reserving ports: RemoteReservedPorts, auth: Auth?, onReceive: @escaping (String) -> Void) throws {
+		try ports.validate(webManagerPort: port)
 		self.port = port
 		self.inbox = FileManager.default.webManagerInbox
 		self._auth = auth
@@ -168,7 +169,8 @@ final class WebManagerServer {
 	private var _pendingRoutes: [String: DispatchWorkItem] = [:]
 
 	func scheduleDebouncedRoute(forPath path: String, url: URL) {
-		_debounceQueue.async {
+		_debounceQueue.async { [weak self] in
+			guard let self else { return }
 			self._pendingRoutes[path]?.cancel()
 
 			let work = DispatchWorkItem { [weak self] in

@@ -17,6 +17,7 @@ struct SourcesView: View {
 	@AppStorage("Feather.shouldStar") private var _shouldStar: Int = 0
 	#endif
 	@StateObject var viewModel = SourcesViewModel.shared
+	@ObservedObject private var gitHub = GitHubSources.shared
 	@State private var _isAddingPresenting = false
 	@State private var _addingSourceLoading = false
 	@State private var _searchText = ""
@@ -48,6 +49,10 @@ struct SourcesView: View {
 		_sources.filter { _searchText.isEmpty || ($0.name?.localizedCaseInsensitiveContains(_searchText) ?? false) }
 	}
 
+	private var _filteredGitHubRepositories: [GitHubRepository] {
+		gitHub.repositories.filter { _searchText.isEmpty || $0.id.localizedCaseInsensitiveContains(_searchText) }
+	}
+
 	@FetchRequest(
 		entity: AltSource.entity(),
 		sortDescriptors: [NSSortDescriptor(keyPath: \AltSource.name, ascending: true)],
@@ -58,6 +63,13 @@ struct SourcesView: View {
 	var body: some View {
 		NBNavigationView(.localized("Sources")) {
 			mainContent
+				.toolbar {
+					ToolbarItem(placement: .navigationBarTrailing) {
+						NavigationLink(destination: AppStoreCatalogView()) {
+							Label(.localized("App Store Catalog"), systemImage: "bag")
+						}
+					}
+				}
 				.navigationDestinationIfAvailable(item: $_navigationSource) { source in
 					SourceAppsView(
 						object: [source],
@@ -136,6 +148,7 @@ struct SourcesView: View {
 				allRepositoriesSection
 				repositoriesSection
 			}
+			gitHubSection
 		}
 		.searchable(text: $_searchText, placement: .platform())
 		.overlay {
@@ -145,7 +158,12 @@ struct SourcesView: View {
 			toolbarContent
 		}
 		.refreshable {
-			await viewModel.fetchSources(_sources, refresh: true)
+			async let sources: Void = viewModel.fetchSources(_sources, refresh: true)
+			async let repositories: Void = _reloadGitHubRepositories()
+			_ = await (sources, repositories)
+		}
+		.task(id: gitHub.repositories) {
+			await gitHub.refreshStale()
 		}
 		.sheet(isPresented: $_isAddingPresenting) {
 			SourcesAddView()
@@ -320,9 +338,35 @@ struct SourcesView: View {
 	}
 
 	@ViewBuilder
+	private var gitHubSection: some View {
+		let repositories = _filteredGitHubRepositories
+		if !repositories.isEmpty {
+			NBSection(.localized("GitHub Repositories"), secondary: "\(repositories.count)") {
+				ForEach(repositories) { GitHubRepositoryRow(repo: $0) }
+			}
+			.disabled(_isEditMode)
+		}
+	}
+
+	@MainActor
+	private func _reloadGitHubRepositories() async {
+		for repository in gitHub.repositories {
+			await gitHub.load(repository)
+		}
+	}
+
+	@ViewBuilder
 	private var emptyStateView: some View {
-		if _filteredSources.isEmpty {
-			NoRepositoriesView { _isAddingPresenting = true }
+		if _filteredSources.isEmpty && _filteredGitHubRepositories.isEmpty {
+			if _sources.isEmpty && gitHub.repositories.isEmpty {
+				NoRepositoriesView { _isAddingPresenting = true }
+			} else {
+				NBContentUnavailable(
+					.localized("No Results"),
+					systemImage: "magnifyingglass",
+					description: .localized("No sources or GitHub repositories match your search.")
+				)
+			}
 		}
 	}
 
@@ -434,7 +478,8 @@ struct SourcesView: View {
 				if let url = source.sourceURL, RyukSignAPI.isPremiumSource(url) {
 					continue
 				}
-				Storage.shared.deleteSource(for: source)
+				do { try Storage.shared.deleteSource(for: source) }
+				catch { Toast.error(error.localizedDescription, duration: .sticky); return }
 			}
 			_selectedSources.removeAll()
 			_isEditMode = false

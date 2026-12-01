@@ -199,7 +199,10 @@ struct SelfUpdateSheet: View {
 
 			if offersReminders {
 				HStack(spacing: 10) {
-					Button { dismiss() } label: {
+					Button {
+						_manager.remindLaterVersion(release.version)
+						dismiss()
+					} label: {
 						Text(.localized("Remind Me Later")).frame(maxWidth: .infinity)
 					}
 					Button(role: .destructive) {

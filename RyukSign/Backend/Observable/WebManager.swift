@@ -60,7 +60,7 @@ final class WebManager: ObservableObject {
 
 	// MARK: Lifecycle
 
-	func start() {
+	func start(reserving ports: RemoteReservedPorts) {
 		guard !isRunning else { return }
 		lastError = nil
 
@@ -69,7 +69,7 @@ final class WebManager: ObservableObject {
 			: nil
 
 		do {
-			_server = try WebManagerServer(port: port, auth: auth) { [weak self] name in
+			_server = try WebManagerServer(port: port, reserving: ports, auth: auth) { [weak self] name in
 				DispatchQueue.main.async {
 					guard let self else { return }
 					self.recentUploads.removeAll { $0 == name }
@@ -97,8 +97,8 @@ final class WebManager: ObservableObject {
 		isRunning = false
 	}
 
-	func toggle() {
-		isRunning ? stop() : start()
+	func toggle(reserving ports: RemoteReservedPorts) {
+		isRunning ? stop() : start(reserving: ports)
 	}
 
 	func clearRecent() {
@@ -106,10 +106,10 @@ final class WebManager: ObservableObject {
 	}
 
 	/// Restart so changed settings (port/auth) take effect.
-	func restartIfRunning() {
+	func restartIfRunning(reserving ports: RemoteReservedPorts) {
 		guard isRunning else { return }
 		stop()
-		start()
+		start(reserving: ports)
 	}
 
 	/// Password protection is only effective with a username AND a non-empty password.

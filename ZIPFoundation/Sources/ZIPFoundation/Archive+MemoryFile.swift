@@ -27,6 +27,11 @@ extension Archive {
             self.data = data
         }
 
+        func truncate(to length: Int) {
+            data.count = length
+            offset = length
+        }
+
         func open(mode: AccessMode) throws -> FILEPointer {
             let cookie = Unmanaged.passRetained(self)
             #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS) || os(watchOS) || os(Android)

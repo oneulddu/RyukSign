@@ -84,7 +84,7 @@ struct InstalledAppState: Equatable, CustomStringConvertible {
 enum UIApplication {
     static func open(_ url: URL) {}
     @MainActor static var sample: () -> Double = { 0 }
-    @MainActor static func installProgress(for id: String) -> Double? { sample() }
+    static func installProgress(for id: String) -> Double? { DispatchQueue.main.sync { sample() } }
 }
 final class BackgroundTaskManager {
     init(taskName: String, expirationTitle: String, expirationBody: String) {}
@@ -103,6 +103,7 @@ final class InstallerStatusViewModel: ObservableObject {
     }
     @Published var status = InstallerStatus.none
     var packageProgress = 0.0
+    var uploadProgress = 0.0
     var installProgress = 0.0
 }
 struct HTTPStatus: Equatable {
@@ -112,7 +113,7 @@ struct HTTPStatus: Equatable {
 }
 struct Abort: Error { init(_ status: HTTPStatus, reason: String = "") {} }
 enum HTTPMethod: String { case GET, HEAD }
-enum HeaderName: String { case contentLength, range, contentType }
+enum HeaderName: String { case contentLength, contentRange, range, contentType }
 struct HTTPHeaders: ExpressibleByDictionaryLiteral {
     enum Compression { case disable }
     var responseCompression: Compression?
@@ -121,30 +122,73 @@ struct HTTPHeaders: ExpressibleByDictionaryLiteral {
     func first(name: HeaderName) -> String? { values[name.rawValue] }
     mutating func add(name: HeaderName, value: String) { values[name.rawValue] = value }
 }
+final class Writer {
+    let fail: Bool
+    var bytes = Data()
+    init(fail: Bool) { self.fail = fail }
+    func writeBuffer(_ buffer: Data) throws {
+        if fail { throw SigningFileHandlerError.appNotFound }
+        bytes.append(buffer)
+    }
+}
+extension Data { var readableBytes: Int { count } }
 final class Response {
-    struct Body { let data: Data; init(data: Data) { self.data = data }; init(string: String) { data = Data(string.utf8) } }
-    let body: Body
+    enum Body {
+        case bytes(Data), managed(Int, (Writer) async throws -> Void), file((Result<Void, Error>) -> Void)
+        init(data: Data) { self = .bytes(data) }
+        init(string: String) { self = .bytes(Data(string.utf8)) }
+        init(managedAsyncStream: @escaping (Writer) async throws -> Void, count: Int, byteBufferAllocator: Void) {
+            self = .managed(count, managedAsyncStream)
+        }
+        func consume(fail: Bool = false) async throws -> Data {
+            guard case let .managed(count, stream) = self else { fatalError("Expected a managed payload") }
+            let writer = Writer(fail: fail)
+            try await stream(writer)
+            assert(writer.bytes.count == count)
+            return writer.bytes
+        }
+        func interrupt() async throws {
+            do { _ = try await consume(fail: true); fatalError("Stream swallowed the write failure") }
+            catch SigningFileHandlerError.appNotFound {}
+        }
+    }
+    var body: Body
     let status: HTTPStatus
     var headers: HTTPHeaders
-    var completion: ((Result<Void, Error>) -> Void)?
     init(status: HTTPStatus, version: Int = 1, headers: HTTPHeaders = [:], body: Body = .init(data: Data())) {
         self.status = status; self.headers = headers; self.body = body
     }
 }
 struct FileIO {
     enum MediaType { case binary }
+    let range: String?
+    typealias FileChunks = AsyncStream<Data>
+    func readFile(at path: String, chunkSize: Int, offset: Int64, byteCount: Int) throws -> FileChunks {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let slice = data[Int(offset)..<(Int(offset) + byteCount)]
+        return FileChunks { stream in
+            for start in stride(from: slice.startIndex, to: slice.endIndex, by: chunkSize) {
+                stream.yield(slice[start..<min(start + chunkSize, slice.endIndex)])
+            }
+            stream.finish()
+        }
+    }
     func streamFile(at path: String, mediaType: MediaType, onCompleted: @escaping (Result<Void, Error>) -> Void = { _ in }) -> Response {
         assert(FileManager.default.fileExists(atPath: path))
-        let response = Response(status: .ok)
-        // Like Vapor, the response retains its completion until consumed or discarded.
-        response.completion = onCompleted
+        let response = Response(status: range == nil ? .ok : .partialContent, body: .file(onCompleted))
+        if let range {
+            assert(range == "bytes=1-3")
+            response.headers.add(name: .contentRange, value: "bytes 1-3/7")
+        }
         return response
     }
 }
+extension FileIO.FileChunks { func closeHandle() async throws {} }
 struct Request {
     let method: HTTPMethod
     let url: URL
-    let fileio = FileIO()
+    var fileio: FileIO { FileIO(range: headers.first(name: .range)) }
+    let byteBufferAllocator: Void = ()
     let version = 1
     var headers: HTTPHeaders = [:]
 }
@@ -311,34 +355,40 @@ checks = r'''
             pipeline._server = server
             server.package = try await prepare(model)
             let app = server.testApplication
-            func get() -> Response { app.route!(Request(method: .GET, url: server.payloadEndpoint)) }
+            func get() -> Response {
+                var request = Request(method: .GET, url: server.payloadEndpoint)
+                request.headers.add(name: .range, value: "bytes=1-3")
+                return app.route!(request)
+            }
             let subscription = model.$status.sink { pipeline.handle($0) }
             var lastReader: Response?
+            var firstReader: Response?
             var offeredAcceptance = false
             UIApplication.sample = {
                 if accepted && !offeredAcceptance {
                     offeredAcceptance = true
                     return 0.88
                 }
-                let first = get()
+                firstReader = get()
                 lastReader = get()
-                first.completion?(.success(()))
                 Clock.advance(121)
                 return 0
             }
             // Vapor can deliver a second error callback for the same failed HTTP/1 body.
             let interrupted = get(), other = get()
-            for _ in 0..<2 { interrupted.completion?(.failure(SigningFileHandlerError.appNotFound)) }
+            for _ in 0..<2 { try await interrupted.body.interrupt() }
             await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
             guard case .sendingPayload = model.status else {
                 fputs("Duplicate completion released the other GET\n", stderr); exit(1)
             }
-            for _ in 0..<2 { other.completion?(.failure(SigningFileHandlerError.appNotFound)) }
+            for _ in 0..<2 { try await other.body.interrupt() }
             await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
             guard let watcher = pipeline._progressTask else {
                 fputs("Duplicate completion prevented verification after the last GET\n", stderr); exit(1)
             }
             await watcher.value
+            let resumed = try await firstReader!.body.consume()
+            assert(resumed == Data("ixt".utf8))
             guard case .installing = model.status, lastReader != nil else {
                 fputs("Install verdict while a resumed reader was active\n", stderr); exit(1)
             }
@@ -350,7 +400,8 @@ checks = r'''
                 return 0
             }
             let idleSince = Clock.now
-            lastReader!.completion?(.success(()))
+            let finalRange = try await lastReader!.body.consume()
+            assert(finalRange == Data("ixt".utf8))
             await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
             await pipeline._progressTask!.value
             let elapsed = Clock.now.timeIntervalSince(idleSince)
@@ -384,7 +435,8 @@ checks = r'''
         let idle = try ServerInstaller(app: TestApp(), viewModel: InstallerStatusViewModel())
         let route = idle.testApplication.route!
         let request = Request(method: .GET, url: idle.plistEndpoint)
-        let manifestData = await Task.detached { route(request).body.data }.value
+        let manifestBody = await Task.detached { route(request).body }.value
+        guard case let .bytes(manifestData) = manifestBody else { fatalError("Expected manifest bytes") }
         let plist = try PropertyListSerialization.propertyList(from: manifestData, format: nil) as! [String: Any]
         let metadata = (plist["items"] as! [[String: Any]])[0]["metadata"] as! [String: String]
         assert(metadata["bundle-identifier"] == "fixture.app" && metadata["title"] == "Example")
@@ -425,7 +477,7 @@ checks = r'''
             server.package = try await prepare(model)
             let folder = server.package!.directory
             var response: Response? = application.route!(Request(method: method, url: server.payloadEndpoint))
-            if fail { response!.completion?(.failure(SigningFileHandlerError.appNotFound)) }
+            if fail { try await response!.body.interrupt() }
             await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
             if method == .HEAD {
                 guard case .none = model.status else { fatalError("HEAD changed state") }
@@ -441,7 +493,10 @@ checks = r'''
             await Task.detached { wait(application.server.stopped) }.value
             try await Task.sleep(nanoseconds: 20_000_000)
             assert(fm.fileExists(atPath: folder.path), "Pending response lost its owner")
-            if method == .GET && !fail { response!.completion?(.success(())) }
+            if method == .GET && !fail {
+                let payload = try await response!.body.consume()
+                assert(payload == Data("fixture".utf8))
+            }
             response = nil // HEAD body is discarded without invoking its completion.
             try await waitRemoved(folder)
         }

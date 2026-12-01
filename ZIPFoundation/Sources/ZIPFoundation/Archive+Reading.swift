@@ -29,58 +29,12 @@ extension Archive {
         guard bufferSize > 0 else {
             throw ArchiveError.invalidBufferSize
         }
-        let fileManager = FileManager()
-        var checksum = CRC32(0)
-        switch entry.type {
-        case .file:
-            guard fileManager.itemExists(at: url) == false else {
-                throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: url.path])
-            }
-            try fileManager.createParentDirectoryStructure(for: url)
-            let destinationRepresentation = fileManager.fileSystemRepresentation(withPath: url.path)
-            guard let destinationFile: FILEPointer = fopen(destinationRepresentation, "wb+") else {
-                throw POSIXError(errno, path: url.path)
-            }
-            defer { fclose(destinationFile) }
-            let consumer = { _ = try Data.write(chunk: $0, to: destinationFile) }
-            checksum = try self.extract(entry, bufferSize: bufferSize, skipCRC32: skipCRC32, useZlib: useZlib,
-                                        progress: progress, consumer: { data in
-                                            try checkpoint?()
-                                            try consumer(data)
-                                        })
-        case .directory:
-            let consumer = { (_: Data) in
-                try fileManager.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
-            }
-            checksum = try self.extract(entry, bufferSize: bufferSize, skipCRC32: skipCRC32, useZlib: useZlib,
-                                        progress: progress, consumer: { data in
-                                            try checkpoint?()
-                                            try consumer(data)
-                                        })
-        case .symlink:
-            guard fileManager.itemExists(at: url) == false else {
-                throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: url.path])
-            }
-            let consumer = { (data: Data) in
-                guard let linkPath = String(data: data, encoding: .utf8) else { throw ArchiveError.invalidEntryPath }
-
-                let parentURL = url.deletingLastPathComponent()
-                let isAbsolutePath = (linkPath as NSString).isAbsolutePath
-                let linkURL = URL(fileURLWithPath: linkPath, relativeTo: isAbsolutePath ? nil : parentURL)
-                let isContained = allowUncontainedSymlinks || linkURL.isContained(in: parentURL)
-                guard isContained else { throw ArchiveError.uncontainedSymlink }
-
-                try fileManager.createParentDirectoryStructure(for: url)
-                try fileManager.createSymbolicLink(atPath: url.path, withDestinationPath: linkPath)
-            }
-            checksum = try self.extract(entry, bufferSize: bufferSize, skipCRC32: skipCRC32, useZlib: useZlib,
-                                        progress: progress, consumer: { data in
-                                            try checkpoint?()
-                                            try consumer(data)
-                                        })
-        }
-        try fileManager.transferAttributes(from: entry, toItemAtURL: url)
-        return checksum
+        let parts = try Archive.memberComponents(url.lastPathComponent)
+        try validateOwner(of: entry)
+        try FileManager.default.createParentDirectoryStructure(for: url)
+        return try ExtractionRoot(url.deletingLastPathComponent()).write(entry, parts: parts, archive: self,
+            bufferSize: bufferSize, skipCRC32: skipCRC32, useZlib: useZlib, allowExternal: allowUncontainedSymlinks,
+            progress: progress, checkpoint: checkpoint)
     }
 
     /// Read a ZIP `Entry` from the receiver and forward its contents to a `Consumer` closure.
@@ -99,6 +53,8 @@ extension Archive {
         guard bufferSize > 0 else {
             throw ArchiveError.invalidBufferSize
         }
+        try entry.validateExtraction()
+        try validateOwner(of: entry)
         var checksum = CRC32(0)
         let localFileHeader = entry.localFileHeader
         guard entry.dataOffset <= UInt64(Int64.max) else { throw ArchiveError.invalidLocalHeaderDataOffset }
@@ -120,16 +76,32 @@ extension Archive {
                                                               skipCRC32: skipCRC32, useZlib: useZlib, progress: progress, with: consumer)
             }
         case .directory:
+            if entry.isCompressed {
+                checksum = try readCompressed(entry: entry, bufferSize: bufferSize, skipCRC32: skipCRC32,
+                                              useZlib: useZlib, progress: nil, with: { _ in })
+            }
             try consumer(Data())
             progress?.completedUnitCount = self.totalUnitCountForReading(entry)
         case .symlink:
-            let localFileHeader = entry.localFileHeader
-            let size = Int(localFileHeader.compressedSize)
-            let data = try Data.readChunk(of: size, from: self.archiveFile)
+            let size = entry.compressedSize
+            let data = try Data.readChunk(of: Int(size), from: self.archiveFile)
+            guard data.count == Int(size) else { throw Data.DataError.unreadableFile }
             checksum = data.crc32(checksum: 0)
             try consumer(data)
             progress?.completedUnitCount = self.totalUnitCountForReading(entry)
         }
         return checksum
+    }
+
+    private func validateOwner(of entry: Entry) throws {
+        guard entry.archiveID == archiveID else { throw ArchiveError.unreadableArchive }
+    }
+}
+
+extension Entry {
+    func validateExtraction() throws {
+        guard CompressionMethod(rawValue: localFileHeader.compressionMethod) != nil else { throw Archive.ArchiveError.invalidCompressionMethod }
+        if type == .directory, uncompressedSize != 0 { throw Archive.ArchiveError.invalidEntrySize }
+        if type == .symlink, isCompressed || compressedSize > UInt64(PATH_MAX) { throw Archive.ArchiveError.invalidEntrySize }
     }
 }

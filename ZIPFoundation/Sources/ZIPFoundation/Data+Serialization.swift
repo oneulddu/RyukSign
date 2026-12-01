@@ -34,14 +34,15 @@ extension Data {
         }
     }
 
-    static func readStruct<T>(from file: FILEPointer, at offset: UInt64)
+    static func readStruct<T>(from file: FILEPointer, at offset: UInt64, before end: UInt64)
     -> T? where T: DataSerializable {
-        guard offset <= .max else { return nil }
-        fseeko(file, off_t(offset), SEEK_SET)
+        guard offset <= end, UInt64(T.size) <= end - offset,
+              let position = off_t(exactly: offset), fseeko(file, position, SEEK_SET) == 0 else { return nil }
         guard let data = try? self.readChunk(of: T.size, from: file) else {
             return nil
         }
         let structure = T(data: data, additionalDataProvider: { (additionalDataSize) -> Data in
+            guard UInt64(additionalDataSize) <= end - offset - UInt64(T.size) else { throw DataError.unreadableFile }
             return try self.readChunk(of: additionalDataSize, from: file)
         })
         return structure
@@ -62,6 +63,7 @@ extension Data {
             let remainingSize = size - bytesRead
             chunkSize = remainingSize < chunkSize ? Int(remainingSize) : chunkSize
             let data = try provider(bytesRead, chunkSize)
+            guard data.count == chunkSize else { throw DataError.unreadableFile }
             try consumer(data)
             if !skipCRC32 {
                 checksum = data.crc32(checksum: checksum)
@@ -101,32 +103,10 @@ extension Data {
             }
         }
         let error = ferror(file)
-        if error > 0 {
+        if error > 0 || sizeWritten != chunk.count {
             throw DataError.unwritableFile
         }
         return sizeWritten
     }
 
-    static func writeLargeChunk(_ chunk: Data, size: UInt64, bufferSize: Int,
-                                to file: FILEPointer) throws -> UInt64 {
-        var sizeWritten: UInt64 = 0
-        chunk.withUnsafeBytes { (rawBufferPointer) in
-            if let baseAddress = rawBufferPointer.baseAddress, rawBufferPointer.count > 0 {
-                let pointer = baseAddress.assumingMemoryBound(to: UInt8.self)
-
-                while sizeWritten < size {
-                    let remainingSize = size - sizeWritten
-                    let chunkSize = Swift.min(Int(remainingSize), bufferSize)
-                    let curPointer = pointer.advanced(by: Int(sizeWritten))
-                    fwrite(curPointer, 1, chunkSize, file)
-                    sizeWritten += UInt64(chunkSize)
-                }
-            }
-        }
-        let error = ferror(file)
-        if error > 0 {
-            throw DataError.unwritableFile
-        }
-        return sizeWritten
-    }
 }

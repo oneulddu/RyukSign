@@ -2,7 +2,7 @@
 //  TabBarPreferences.swift
 //  RyukSign
 //
-//  Source of truth for tab bar order, visibility and default launch tab. Default
+//  Source of truth for tab bar order, visibility, default launch tab and symbol style. Default
 //  tabs carry no native `.customizationID`, so order is purely the ForEach order —
 //  no conflict with `.tabViewCustomization` (which only governs Certificates + Sources).
 //
@@ -20,6 +20,13 @@ final class TabBarPreferences: ObservableObject {
 	@Published var defaultLaunch: TabEnum {
 		didSet { _save() }
 	}
+	/// Appearance only: tab identity, order and selection are unaffected.
+	@Published var usesFilledSymbols: Bool {
+		didSet { _save() }
+	}
+
+	private static let _defaultLaunch: TabEnum = .library
+	private static let _defaultUsesFilledSymbols = true
 
 	private let _key = "Feather.tabBarPreferences"
 
@@ -27,11 +34,13 @@ final class TabBarPreferences: ObservableObject {
 		var order: [String]
 		var hidden: [String]
 		var defaultLaunch: String
+		var filledSymbols: Bool
 
-		init(order: [String], hidden: [String], defaultLaunch: String) {
+		init(order: [String], hidden: [String], defaultLaunch: String, filledSymbols: Bool) {
 			self.order = order
 			self.hidden = hidden
 			self.defaultLaunch = defaultLaunch
+			self.filledSymbols = filledSymbols
 		}
 
 		// Tolerant so a future non-optional field can't fail the whole decode and reset the bar.
@@ -39,7 +48,8 @@ final class TabBarPreferences: ObservableObject {
 			let c = try decoder.container(keyedBy: CodingKeys.self)
 			order = try c.decodeIfPresent([String].self, forKey: .order) ?? []
 			hidden = try c.decodeIfPresent([String].self, forKey: .hidden) ?? []
-			defaultLaunch = try c.decodeIfPresent(String.self, forKey: .defaultLaunch) ?? TabEnum.library.rawValue
+			defaultLaunch = try c.decodeIfPresent(String.self, forKey: .defaultLaunch) ?? TabBarPreferences._defaultLaunch.rawValue
+			filledSymbols = try c.decodeIfPresent(Bool.self, forKey: .filledSymbols) ?? TabBarPreferences._defaultUsesFilledSymbols
 		}
 	}
 
@@ -48,7 +58,8 @@ final class TabBarPreferences: ObservableObject {
 
 		var loadedOrder = TabEnum.defaultTabs
 		var loadedHidden: Set<TabEnum> = []
-		var loadedLaunch: TabEnum = .library
+		var loadedLaunch = Self._defaultLaunch
+		var loadedFilledSymbols = Self._defaultUsesFilledSymbols
 
 		if
 			let data = defaults.data(forKey: _key),
@@ -56,7 +67,8 @@ final class TabBarPreferences: ObservableObject {
 		{
 			loadedOrder = stored.order.compactMap { TabEnum(rawValue: $0) }
 			loadedHidden = Set(stored.hidden.compactMap { TabEnum(rawValue: $0) })
-			loadedLaunch = TabEnum(rawValue: stored.defaultLaunch) ?? .library
+			loadedLaunch = TabEnum(rawValue: stored.defaultLaunch) ?? Self._defaultLaunch
+			loadedFilledSymbols = stored.filledSymbols
 		} else if defaults.object(forKey: "Feather.showTweaksTab") != nil,
 				  defaults.bool(forKey: "Feather.showTweaksTab") == false {
 			// Migrate the old showTweaksTab toggle.
@@ -66,6 +78,7 @@ final class TabBarPreferences: ObservableObject {
 		self.order = loadedOrder
 		self.hidden = loadedHidden
 		self.defaultLaunch = loadedLaunch
+		self.usesFilledSymbols = loadedFilledSymbols
 
 		_normalize()
 	}
@@ -114,6 +127,19 @@ final class TabBarPreferences: ObservableObject {
 		_save()
 	}
 
+	var isDefault: Bool {
+		orderedTabs == TabEnum.defaultTabs && hidden.isEmpty
+			&& defaultLaunch == Self._defaultLaunch && usesFilledSymbols == Self._defaultUsesFilledSymbols
+	}
+
+	/// Every default tab visible in `TabEnum.defaultTabs` order, Library on launch, filled symbols.
+	func resetToDefaults() {
+		order = TabEnum.defaultTabs
+		hidden = []
+		usesFilledSymbols = Self._defaultUsesFilledSymbols
+		defaultLaunch = Self._defaultLaunch
+	}
+
 	// MARK: Internal
 
 	private func _normalize() {
@@ -127,7 +153,8 @@ final class TabBarPreferences: ObservableObject {
 		let stored = Stored(
 			order: orderedTabs.map { $0.rawValue },
 			hidden: hidden.map { $0.rawValue },
-			defaultLaunch: defaultLaunch.rawValue
+			defaultLaunch: defaultLaunch.rawValue,
+			filledSymbols: usesFilledSymbols
 		)
 		if let data = try? JSONEncoder().encode(stored) {
 			UserDefaults.standard.set(data, forKey: _key)

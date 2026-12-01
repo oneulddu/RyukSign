@@ -26,7 +26,7 @@ def declaration(source, signature):
     return source[start:end]
 
 
-DATABASE = declaration(SOURCE, "\tfunc addToDatabase()")
+DATABASE = "@MainActor " + declaration(SOURCE, "\tfunc addToDatabase()")
 # Accelerate only the historical deadline if restored; the production method is
 # otherwise compiled unchanged. A 120 ms successful save must not become a timeout.
 DATABASE = re.sub(r"(asyncAfter\(deadline:\s*\.now\(\)\s*\+\s*)10\b",
@@ -60,7 +60,15 @@ extension FileManager {
 protocol AppInfoPresentable { var uuid: String { get } }
 struct Row: AppInfoPresentable { let uuid: String }
 struct AppOrigin: Equatable { let source: String }
+struct PublicAcquisition {
+ func completed(with path: [URL]?) -> Self? { self }
+ static func record(_ proof: Self?, for uuid: String) {
+  precondition(Storage.shared.state(uuid).saved, "Public acquisition recorded before successful save")
+ }
+}
 final class Download {
+ let lifecycle = NSRecursiveLock(), isCancelled = false
+ let acquisition: PublicAcquisition? = PublicAcquisition(), completedAssetPath: [URL]? = nil
  let origin = AppOrigin(source: "fixture-source")
 }
 final class AppOrigins: @unchecked Sendable {

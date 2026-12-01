@@ -11,10 +11,6 @@
 import Foundation
 
 extension Archive {
-    enum ModifyOperation: Int {
-        case remove = -1
-        case add = 1
-    }
 
     typealias EndOfCentralDirectoryStructure = (EndOfCentralDirectoryRecord, ZIP64EndOfCentralDirectory?)
 
@@ -119,20 +115,25 @@ extension Archive {
                          progress: Progress? = nil, provider: Provider) throws {
         guard self.accessMode != .read else { throw ArchiveError.unwritableArchive }
         // Directories and symlinks cannot be compressed
+        guard bufferSize > 0 else { throw ArchiveError.invalidBufferSize }
+        guard uncompressedSize >= 0, type != .directory || uncompressedSize == 0 else { throw ArchiveError.invalidEntrySize }
+        guard path.utf8.count <= Int(UInt16.max) else { throw ArchiveError.invalidEntryPath }
+        let diskFD = isMemoryArchive ? nil : fileno(archiveFile)
+        if let diskFD { try lockForWriting(diskFD) }
+        defer { if let diskFD { flock(diskFD, LOCK_UN) } }
+        let entryCount = try entryCountForAppend(diskFD: diskFD)
         let compressionMethod = type == .file ? compressionMethod : .none
         progress?.totalUnitCount = type == .directory ? defaultDirectoryUnitCount : uncompressedSize
-        let (eocdRecord, zip64EOCD) = (self.endOfCentralDirectoryRecord, self.zip64EndOfCentralDirectory)
-        guard self.offsetToStartOfCentralDirectory <= .max else { throw ArchiveError.invalidCentralDirectoryOffset }
-        var startOfCD = Int64(self.offsetToStartOfCentralDirectory)
-        fseeko(self.archiveFile, off_t(startOfCD), SEEK_SET)
-        let existingSize = self.sizeOfCentralDirectory
-        let existingData = try Data.readChunk(of: Int(existingSize), from: self.archiveFile)
-        fseeko(self.archiveFile, off_t(startOfCD), SEEK_SET)
-        let fileHeaderStart = Int64(ftello(self.archiveFile))
-        guard fileHeaderStart >= 0 else { throw ArchiveError.unwritableArchive }
+        let fileHeaderStart = off_t(offsetToStartOfCentralDirectory)
+        guard fseeko(archiveFile, 0, SEEK_END) == 0 else { throw ArchiveError.unreadableArchive }
+        let originalEnd = ftello(archiveFile)
+        guard originalEnd >= fileHeaderStart, fseeko(archiveFile, fileHeaderStart, SEEK_SET) == 0 else { throw ArchiveError.unreadableArchive }
+        let tailSize = Int(originalEnd - fileHeaderStart)
+        let originalTail = try Data.readChunk(of: tailSize, from: archiveFile)
+        guard originalTail.count == tailSize, sizeOfCentralDirectory <= tailSize,
+              fseeko(archiveFile, fileHeaderStart, SEEK_SET) == 0 else { throw ArchiveError.unreadableArchive }
 
         let modDateTime = modificationDate.fileModificationDateTime
-        defer { fflush(self.archiveFile) }
         do {
             // Local File Header
             var localFileHeader = try self.writeLocalFileHeader(path: path, compressionMethod: compressionMethod,
@@ -141,21 +142,27 @@ extension Archive {
             // File Data
             let (written, checksum) = try self.writeEntry(uncompressedSize: uncompressedSize, type: type,
                                                           compressionMethod: compressionMethod, bufferSize: bufferSize,
-                                                          progress: progress, provider: provider)
-            startOfCD = Int64(ftello(self.archiveFile))
+                                                          progress: progress) { position, size in
+                let bytes = try provider(position, size)
+                if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+                guard bytes.count == size else { throw ArchiveError.invalidEntrySize }
+                return bytes
+            }
+            let startOfCD = ftello(self.archiveFile)
             guard startOfCD >= 0 else { throw ArchiveError.unwritableArchive }
 
             // Write the local file header a second time. Now with compressedSize (if applicable) and a valid checksum.
-            fseeko(self.archiveFile, off_t(fileHeaderStart), SEEK_SET)
+            guard fseeko(archiveFile, fileHeaderStart, SEEK_SET) == 0 else { throw ArchiveError.unwritableArchive }
             localFileHeader = try self.writeLocalFileHeader(path: path, compressionMethod: compressionMethod,
                                                             size: (UInt64(uncompressedSize), UInt64(written)),
                                                             checksum: checksum, modificationDateTime: modDateTime)
             // Central Directory
-            fseeko(self.archiveFile, off_t(startOfCD), SEEK_SET)
-            _ = try Data.writeLargeChunk(existingData, size: existingSize, bufferSize: bufferSize, to: archiveFile)
+            if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+            guard fseeko(archiveFile, startOfCD, SEEK_SET) == 0 else { throw ArchiveError.unwritableArchive }
+            _ = try Data.write(chunk: originalTail.prefix(Int(sizeOfCentralDirectory)), to: archiveFile)
             let permissions = permissions ?? (type == .directory ? defaultDirectoryPermissions : defaultFilePermissions)
             let externalAttributes = FileManager.externalFileAttributesForEntry(of: type, permissions: permissions)
-            let centralDir = try self.writeCentralDirectoryStructure(localFileHeader: localFileHeader,
+            _ = try self.writeCentralDirectoryStructure(localFileHeader: localFileHeader,
                                                                      relativeOffset: UInt64(fileHeaderStart),
                                                                      externalFileAttributes: externalAttributes)
             // End of Central Directory Record (including ZIP64 End of Central Directory Record/Locator)
@@ -163,13 +170,22 @@ extension Archive {
             guard startOfEOCD >= 0 else { throw ArchiveError.unwritableArchive }
 
             let eocd = try
-                self.writeEndOfCentralDirectory(centralDirectoryStructure: centralDir,
-                                                startOfCentralDirectory: UInt64(startOfCD),
-                                                startOfEndOfCentralDirectory: UInt64(startOfEOCD), operation: .add)
+                self.writeEndOfCentralDirectory(startOfCentralDirectory: UInt64(startOfCD),
+                                                startOfEndOfCentralDirectory: UInt64(startOfEOCD), entryCount: entryCount)
+            if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+            guard fflush(archiveFile) == 0 else { throw ArchiveError.unwritableArchive }
+            try recordFlushedRevision(diskFD)
             (self.endOfCentralDirectoryRecord, self.zip64EndOfCentralDirectory) = eocd
-        } catch ArchiveError.cancelledOperation {
-            try rollback(UInt64(fileHeaderStart), (existingData, existingSize), bufferSize, eocdRecord, zip64EOCD)
-            throw ArchiveError.cancelledOperation
+        } catch {
+            invalidateDirectoryValidation()
+            clearerr(self.archiveFile)
+            guard fseeko(archiveFile, fileHeaderStart, SEEK_SET) == 0 else { throw ArchiveError.unwritableArchive }
+            _ = try Data.write(chunk: originalTail, to: archiveFile)
+            guard fflush(archiveFile) == 0 else { throw ArchiveError.unwritableArchive }
+            if let memoryFile { memoryFile.truncate(to: Int(originalEnd)) }
+            else if ftruncate(fileno(archiveFile), originalEnd) != 0 { throw ArchiveError.unwritableArchive }
+            try recordFlushedRevision(diskFD)
+            throw error
         }
     }
 
@@ -182,116 +198,105 @@ extension Archive {
     /// - Throws: An error if the `Entry` is malformed or the receiver is not writable.
     public func remove(_ entry: Entry, bufferSize: Int = defaultReadChunkSize, progress: Progress? = nil) throws {
         guard self.accessMode != .read else { throw ArchiveError.unwritableArchive }
+        guard bufferSize > 0 else { throw ArchiveError.invalidBufferSize }
+        let snapshotRevision = isMemoryArchive ? nil : try BackingRevision(Self.descriptorStat(fileno(archiveFile)))
+        guard snapshotRevision == backingRevision else { throw ArchiveError.unwritableArchive }
+        var cursor = DirectoryCursor(self)
+        var retained: [Entry] = []
+        var matches = 0
+        var total: Int64 = 0
+        while let current = try cursor.next() {
+            if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+            if current.archiveID == entry.archiveID && current == entry { matches += 1 }
+            else {
+                retained.append(current)
+                let (sum, overflow) = total.addingReportingOverflow(Int64(current.localSize))
+                guard !overflow else { throw ArchiveError.invalidLocalHeaderSize }
+                total = sum
+            }
+        }
+        guard matches == 1 else { throw ArchiveError.unwritableArchive }
+        try requireRewritableDirectory(cursor)
         let (tempArchive, tempDir) = try self.makeTempArchive()
+        defer { withExtendedLifetime(tempArchive) {} }
         defer { tempDir.map { try? FileManager().removeItem(at: $0) } }
-        progress?.totalUnitCount = self.totalUnitCountForRemoving(entry)
-        var centralDirectoryData = Data()
-        var offset: UInt64 = 0
-        for currentEntry in self {
-            let cds = currentEntry.centralDirectoryStructure
-            if currentEntry != entry {
-                let entryStart = cds.effectiveRelativeOffsetOfLocalHeader
-                fseeko(self.archiveFile, off_t(entryStart), SEEK_SET)
-                let provider: Provider = { (_, chunkSize) -> Data in
-                    return try Data.readChunk(of: chunkSize, from: self.archiveFile)
-                }
-                let consumer: Consumer = {
-                    if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
-                    _ = try Data.write(chunk: $0, to: tempArchive.archiveFile)
-                    progress?.completedUnitCount += Int64($0.count)
-                }
-                guard currentEntry.localSize <= .max else { throw ArchiveError.invalidLocalHeaderSize }
-                _ = try Data.consumePart(of: Int64(currentEntry.localSize), chunkSize: bufferSize,
-                                         provider: provider, consumer: consumer)
-                let updatedCentralDirectory = updateOffsetInCentralDirectory(centralDirectoryStructure: cds,
-                                                                             updatedOffset: entryStart - offset)
-                centralDirectoryData.append(updatedCentralDirectory.data)
-            } else { offset = currentEntry.localSize }
+        progress?.totalUnitCount = total
+        let output = tempArchive.archiveFile
+        func position() throws -> UInt64 {
+            guard let value = UInt64(exactly: ftello(output)) else { throw ArchiveError.unwritableArchive }
+            return value
         }
-        let startOfCentralDirectory = Int64(ftello(tempArchive.archiveFile))
-        guard startOfCentralDirectory >= 0 else { throw ArchiveError.unwritableArchive }
-
-        _ = try Data.write(chunk: centralDirectoryData, to: tempArchive.archiveFile)
-        let startOfEndOfCentralDirectory = Int64(ftello(tempArchive.archiveFile))
-        guard startOfEndOfCentralDirectory >= 0 else { throw ArchiveError.unwritableArchive }
-
-        tempArchive.endOfCentralDirectoryRecord = self.endOfCentralDirectoryRecord
-        tempArchive.zip64EndOfCentralDirectory = self.zip64EndOfCentralDirectory
-        let ecodStructure = try
-            tempArchive.writeEndOfCentralDirectory(centralDirectoryStructure: entry.centralDirectoryStructure,
-                                                   startOfCentralDirectory: UInt64(startOfCentralDirectory),
-                                                   startOfEndOfCentralDirectory: UInt64(startOfEndOfCentralDirectory),
-                                                   operation: .remove)
-        (tempArchive.endOfCentralDirectoryRecord, tempArchive.zip64EndOfCentralDirectory) = ecodStructure
-        (self.endOfCentralDirectoryRecord, self.zip64EndOfCentralDirectory) = ecodStructure
-        fflush(tempArchive.archiveFile)
-        try self.replaceCurrentArchive(with: tempArchive)
-    }
-
-    func replaceCurrentArchive(with archive: Archive) throws {
-        if self.isMemoryArchive {
-            #if swift(>=5.0)
-            guard let data = archive.data else {
-                throw ArchiveError.unwritableArchive
-            }
-
+        var offsets: [UInt64: UInt64] = [:]
+        // Copy in physical order so no retained record needs a wider offset field.
+        for current in retained.sorted(by: { $0.localRange.lowerBound < $1.localRange.lowerBound }) {
+            let range = current.localRange
+            guard fseeko(archiveFile, off_t(range.lowerBound), SEEK_SET) == 0 else { throw ArchiveError.unreadableArchive }
+            offsets[range.lowerBound] = try position()
+            _ = try Data.consumePart(of: Int64(current.localSize), chunkSize: bufferSize, skipCRC32: true, provider: { _, count in
+                try Data.readChunk(of: count, from: self.archiveFile)
+            }, consumer: { bytes in
+                if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+                _ = try Data.write(chunk: bytes, to: output)
+                progress?.completedUnitCount += Int64(bytes.count)
+            })
+        }
+        let start = try position()
+        for current in retained {
+            let record = try current.centralDirectoryStructure.data(relocatingTo: offsets[current.localRange.lowerBound]!)
+            _ = try Data.write(chunk: record, to: output)
+        }
+        tempArchive.endOfCentralDirectoryRecord = endOfCentralDirectoryRecord
+        let records = try tempArchive.writeEndOfCentralDirectory(startOfCentralDirectory: start,
+                                  startOfEndOfCentralDirectory: position(), entryCount: UInt64(retained.count))
+        guard fflush(output) == 0 else { throw ArchiveError.unwritableArchive }
+        if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+        if isMemoryArchive {
+            guard let data = tempArchive.data else { throw ArchiveError.unwritableArchive }
             let config = try Archive.makeBackingConfiguration(for: data, mode: .update)
-            self.archiveFile = config.file
-            self.memoryFile = config.memoryFile
-            self.endOfCentralDirectoryRecord = config.endOfCentralDirectoryRecord
-            self.zip64EndOfCentralDirectory = config.zip64EndOfCentralDirectory
-            #endif
+            archiveFile = config.file
+            memoryFile = config.memoryFile
         } else {
-            let fileManager = FileManager()
-            #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS) || os(watchOS)
+            let sourceFD = fileno(archiveFile)
+            let replacement: FILEPointer
+            let replacementRevision = try BackingRevision(Self.descriptorStat(fileno(output)))
             do {
-                _ = try fileManager.replaceItemAt(self.url, withItemAt: archive.url)
-            } catch {
-                _ = try fileManager.removeItem(at: self.url)
-                _ = try fileManager.moveItem(at: archive.url, to: self.url)
+                try lockForWriting(sourceFD)
+                defer { flock(sourceFD, LOCK_UN) }
+                if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+                let info = try checkedDestination(sourceFD)
+                guard BackingRevision(info) == snapshotRevision else { throw ArchiveError.unwritableArchive }
+                guard fchmod(fileno(output), info.st_mode & 0o777) == 0 else { throw ArchiveError.unwritableArchive }
+                guard let file = fopen(tempArchive.url.path, "rb+") else { throw ArchiveError.unwritableArchive }
+                guard rename(tempArchive.url.path, url.path) == 0 else {
+                    let failure = POSIXError(errno, path: url.path)
+                    fclose(file)
+                    throw failure
+                }
+                replacement = file
             }
-            #else
-            _ = try fileManager.removeItem(at: self.url)
-            _ = try fileManager.moveItem(at: archive.url, to: self.url)
-            #endif
-            let fileSystemRepresentation = fileManager.fileSystemRepresentation(withPath: self.url.path)
-            guard let file = fopen(fileSystemRepresentation, "rb+") else { throw ArchiveError.unreadableArchive }
-
-            self.archiveFile = file
+            archiveFile = replacement
+            backingRevision = replacementRevision
         }
+        (endOfCentralDirectoryRecord, zip64EndOfCentralDirectory) = records
+        archiveID = UUID()
     }
 }
 
 // MARK: - Private
 
-private extension Archive {
+extension Archive {
 
-    func updateOffsetInCentralDirectory(centralDirectoryStructure: CentralDirectoryStructure,
-                                        updatedOffset: UInt64) -> CentralDirectoryStructure {
-        let zip64ExtendedInformation = Entry.ZIP64ExtendedInformation(
-            zip64ExtendedInformation: centralDirectoryStructure.zip64ExtendedInformation, offset: updatedOffset)
-        let offsetInCD = updatedOffset < maxOffsetOfLocalFileHeader ? UInt32(updatedOffset) : UInt32.max
-        return CentralDirectoryStructure(centralDirectoryStructure: centralDirectoryStructure,
-                                         zip64ExtendedInformation: zip64ExtendedInformation,
-                                         relativeOffset: offsetInCD)
+    func requireRewritableDirectory(_ cursor: DirectoryCursor) throws {
+        guard !cursor.signed, zip64EndOfCentralDirectory?.record.hasExtensibleData != true else { throw ArchiveError.unwritableArchive }
     }
 
-    func rollback(_ localFileHeaderStart: UInt64, _ existingCentralDirectory: (data: Data, size: UInt64),
-                  _ bufferSize: Int, _ endOfCentralDirRecord: EndOfCentralDirectoryRecord,
-                  _ zip64EndOfCentralDirectory: ZIP64EndOfCentralDirectory?) throws {
-        fflush(self.archiveFile)
-        ftruncate(fileno(self.archiveFile), off_t(localFileHeaderStart))
-        fseeko(self.archiveFile, off_t(localFileHeaderStart), SEEK_SET)
-        _ = try Data.writeLargeChunk(existingCentralDirectory.data, size: existingCentralDirectory.size,
-                                     bufferSize: bufferSize, to: archiveFile)
-        _ = try Data.write(chunk: existingCentralDirectory.data, to: self.archiveFile)
-        if let zip64EOCD = zip64EndOfCentralDirectory {
-            _ = try Data.write(chunk: zip64EOCD.data, to: self.archiveFile)
+    private func lockForWriting(_ fd: Int32) throws {
+        while flock(fd, LOCK_EX) != 0 {
+            if errno != EINTR { throw POSIXError(errno, path: url.path) }
         }
-        _ = try Data.write(chunk: endOfCentralDirRecord.data, to: self.archiveFile)
     }
 
-    func makeTempArchive() throws -> (Archive, URL?) {
+    private func makeTempArchive() throws -> (Archive, URL?) {
         var archive: Archive
         var url: URL?
         if self.isMemoryArchive {
@@ -302,14 +307,14 @@ private extension Archive {
             fatalError("Memory archives are unsupported.")
             #endif
         } else {
-            let manager = FileManager()
-            let tempDir = URL.temporaryReplacementDirectoryURL(for: self)
-            let uniqueString = ProcessInfo.processInfo.globallyUniqueString
-            let tempArchiveURL = tempDir.appendingPathComponent(uniqueString)
-            try manager.createParentDirectoryStructure(for: tempArchiveURL)
-            let tempArchive = try Archive(url: tempArchiveURL, accessMode: .create)
-            archive = tempArchive
-            url = tempDir
+            var template = self.url.deletingLastPathComponent().appendingPathComponent(".zip-rewrite.XXXXXX").path.utf8CString
+            let directory = try template.withUnsafeMutableBufferPointer { chars -> URL in
+                guard let name = mkdtemp(chars.baseAddress!) else { throw POSIXError(errno, path: self.url.path) }
+                return URL(fileURLWithPath: String(cString: name), isDirectory: true)
+            }
+            do { archive = try Archive(url: directory.appendingPathComponent("archive"), accessMode: .create) }
+            catch { try FileManager.default.removeItem(at: directory); throw error }
+            url = directory
         }
         return (archive, url)
     }

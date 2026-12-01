@@ -31,6 +31,9 @@ struct AppearanceView: View {
 	@AppStorage("Feather.showSourcesUpdateBadge")
 	private var _showSourcesUpdateBadge: Bool = true
 
+	@AppStorage("Feather.showLibraryUpdateBadge")
+	private var _showLibraryUpdateBadge: Bool = true
+
 	@AppStorage("Feather.shouldTintIcons")
 	private var _shouldTintIcons: Bool = false
 
@@ -73,13 +76,16 @@ struct AppearanceView: View {
 				)
 			}
 
-			if #available(iOS 18.0, *) {
-				NBSection(.localized("Library")) {
+			NBSection(.localized("Library")) {
+				if #available(iOS 18.0, *) {
 					Toggle(.localized("Dynamic Icons"), isOn: $_shouldChangeIconsBasedOffStyle)
 					if #available(iOS 18.2, *) {
 						Toggle(.localized("Tinted Icons"), isOn: $_shouldTintIcons)
 					}
 				}
+				Toggle(.localized("Update Count Badge"), isOn: $_showLibraryUpdateBadge)
+			} footer: {
+				Text(.localized("The update count badge shows the number of apps with available updates on the Library tab."))
 			}
 
 			NBSection(.localized("Sources")) {

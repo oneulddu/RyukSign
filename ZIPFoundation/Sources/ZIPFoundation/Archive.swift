@@ -56,8 +56,7 @@ let memoryURLScheme = "memory"
 public final class Archive: Sequence {
 
     typealias LocalFileHeader = Entry.LocalFileHeader
-    typealias DataDescriptor = Entry.DefaultDataDescriptor
-    typealias ZIP64DataDescriptor = Entry.ZIP64DataDescriptor
+    var archiveID = UUID()
     typealias CentralDirectoryStructure = Entry.CentralDirectoryStructure
 
     /// An error that occurs during reading, creating or updating a ZIP file.
@@ -116,6 +115,7 @@ public final class Archive: Sequence {
     }
 
     struct EndOfCentralDirectoryRecord: DataSerializable {
+        var hasTrailingSignature = false
         let endOfCentralDirectorySignature = UInt32(endOfCentralDirectoryStructSignature)
         let numberOfDisk: UInt16
         let numberOfDiskStart: UInt16
@@ -132,8 +132,31 @@ public final class Archive: Sequence {
     public let url: URL
     /// Access mode for an archive file.
     public let accessMode: AccessMode
+    struct BackingRevision: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let seconds: time_t
+        let nanoseconds: Int
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            #if canImport(Darwin)
+            let modified = info.st_mtimespec
+            #else
+            let modified = info.st_mtim
+            #endif
+            seconds = modified.tv_sec
+            nanoseconds = modified.tv_nsec
+        }
+    }
+    var backingRevision: BackingRevision?
+    private var directoryValidated: Bool
     var archiveFile: FILEPointer {
         willSet {
+            invalidateDirectoryValidation()
             fclose(self.archiveFile)
         }
     }
@@ -174,7 +197,9 @@ public final class Archive: Sequence {
         self.url = url
         self.accessMode = mode
         self.pathEncoding = pathEncoding
-        let config = try Archive.makeBackingConfiguration(for: url, mode: mode)
+        let (config, openedRevision) = try Archive.makeBackingConfiguration(for: url, mode: mode)
+        self.backingRevision = openedRevision
+        self.directoryValidated = mode == .create
         self.archiveFile = config.file
         self.endOfCentralDirectoryRecord = config.endOfCentralDirectoryRecord
         self.zip64EndOfCentralDirectory = config.zip64EndOfCentralDirectory
@@ -204,6 +229,7 @@ public final class Archive: Sequence {
         self.accessMode = mode
         self.pathEncoding = pathEncoding
         let config = try Archive.makeBackingConfiguration(for: data, mode: mode)
+        self.directoryValidated = mode == .create
         self.archiveFile = config.file
         self.memoryFile = config.memoryFile
         self.endOfCentralDirectoryRecord = config.endOfCentralDirectoryRecord
@@ -215,44 +241,65 @@ public final class Archive: Sequence {
         fclose(self.archiveFile)
     }
 
-    public func makeIterator() -> AnyIterator<Entry> {
-        let totalNumberOfEntriesInCD = self.totalNumberOfEntriesInCentralDirectory
-        var directoryIndex = self.offsetToStartOfCentralDirectory
-        var index = 0
-        return AnyIterator {
-            guard index < totalNumberOfEntriesInCD else { return nil }
-            guard let centralDirStruct: CentralDirectoryStructure = Data.readStruct(from: self.archiveFile,
-                                                                                    at: directoryIndex) else {
-                return nil
+    func entryCountForAppend(diskFD: Int32?) throws -> UInt64 {
+        let revision = try diskFD.map { try BackingRevision(checkedDestination($0)) }
+        if let revision, revision != backingRevision {
+            invalidateDirectoryValidation()
+            archiveID = UUID()
+            // Another handle may have rewritten bytes still in the stdio read buffer.
+            #if canImport(Darwin)
+            guard fpurge(archiveFile) == 0 else { throw ArchiveError.unreadableArchive }
+            #else
+            guard fflush(archiveFile) == 0 else { throw ArchiveError.unreadableArchive }
+            #endif
+            guard let records = Self.scanForEndOfCentralDirectoryRecord(in: archiveFile) else {
+                throw ArchiveError.missingEndOfCentralDirectoryRecord
             }
-            let offset = UInt64(centralDirStruct.effectiveRelativeOffsetOfLocalHeader)
-            guard let localFileHeader: LocalFileHeader = Data.readStruct(from: self.archiveFile,
-                                                                         at: offset) else { return nil }
-            var dataDescriptor: DataDescriptor?
-            var zip64DataDescriptor: ZIP64DataDescriptor?
-            if centralDirStruct.usesDataDescriptor {
-                let additionalSize = UInt64(localFileHeader.fileNameLength) + UInt64(localFileHeader.extraFieldLength)
-                let isCompressed = centralDirStruct.compressionMethod != CompressionMethod.none.rawValue
-                let dataSize = isCompressed
-                ? centralDirStruct.effectiveCompressedSize
-                : centralDirStruct.effectiveUncompressedSize
-                let descriptorPosition = offset + UInt64(LocalFileHeader.size) + additionalSize + dataSize
-                if centralDirStruct.isZIP64 {
-                    zip64DataDescriptor = Data.readStruct(from: self.archiveFile, at: descriptorPosition)
-                } else {
-                    dataDescriptor = Data.readStruct(from: self.archiveFile, at: descriptorPosition)
-                }
-            }
-            defer {
-                directoryIndex += UInt64(CentralDirectoryStructure.size)
-                directoryIndex += UInt64(centralDirStruct.fileNameLength)
-                directoryIndex += UInt64(centralDirStruct.extraFieldLength)
-                directoryIndex += UInt64(centralDirStruct.fileCommentLength)
-                index += 1
-            }
-            return Entry(centralDirectoryStructure: centralDirStruct, localFileHeader: localFileHeader,
-                         dataDescriptor: dataDescriptor, zip64DataDescriptor: zip64DataDescriptor)
+            (endOfCentralDirectoryRecord, zip64EndOfCentralDirectory) = records
+            backingRevision = revision
         }
+        let (count, overflow) = totalNumberOfEntriesInCentralDirectory.addingReportingOverflow(1)
+        guard !overflow else { throw ArchiveError.invalidCentralDirectoryEntryCount }
+        if !directoryValidated {
+            var cursor = DirectoryCursor(self)
+            while try cursor.next() != nil {}
+            try requireRewritableDirectory(cursor)
+            directoryValidated = true
+        }
+        return count
+    }
+
+    func invalidateDirectoryValidation() {
+        directoryValidated = false
+        backingRevision = nil
+    }
+
+    static func descriptorStat(_ fd: Int32) throws -> stat {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw ArchiveError.unwritableArchive }
+        return info
+    }
+
+    func checkedDestination(_ fd: Int32) throws -> stat {
+        let info = try Self.descriptorStat(fd)
+        var target = stat()
+        guard lstat(url.path, &target) == 0, target.st_mode & S_IFMT == S_IFREG,
+              target.st_dev == info.st_dev, target.st_ino == info.st_ino else { throw ArchiveError.unwritableArchive }
+        return info
+    }
+
+    func recordFlushedRevision(_ diskFD: Int32?) throws {
+        backingRevision = try diskFD.map { try BackingRevision(Self.descriptorStat($0)) }
+    }
+
+    public func forEachEntry(_ body: (Entry) throws -> Void) throws {
+        var cursor = DirectoryCursor(self)
+        while let entry = try cursor.next() { try body(entry) }
+    }
+
+    public func makeIterator() -> AnyIterator<Entry> {
+        var cursor = DirectoryCursor(self)
+        return AnyIterator { try? cursor.next() }
     }
 
     /// Retrieve the ZIP `Entry` with the given `path` from the receiver.
@@ -272,45 +319,61 @@ public final class Archive: Sequence {
 
     // MARK: - Helpers
 
+    static func hasDirectorySignature(in file: FILEPointer, from start: UInt64, to end: UInt64) -> Bool {
+        guard start <= end, end - start >= 6, fseeko(file, off_t(start), SEEK_SET) == 0,
+              let header = try? Data.readChunk(of: 6, from: file), header.count == 6 else { return false }
+        return header.scanValue(start: 0) == UInt32(0x05054b50) && UInt64(header.scanValue(start: 4) as UInt16) == end - start - 6
+    }
+
     static func scanForEndOfCentralDirectoryRecord(in file: FILEPointer)
     -> EndOfCentralDirectoryStructure? {
-        var eocdOffset: UInt64 = 0
-        var index = minEndOfCentralDirectoryOffset
-        fseeko(file, 0, SEEK_END)
+        guard fseeko(file, 0, SEEK_END) == 0 else { return nil }
         let archiveLength = Int64(ftello(file))
-        guard archiveLength >= 0 else { return nil }
-
-        while eocdOffset == 0 && index <= archiveLength {
-            fseeko(file, off_t(archiveLength - index), SEEK_SET)
-            var potentialDirectoryEndTag: UInt32 = UInt32()
-            fread(&potentialDirectoryEndTag, 1, MemoryLayout<UInt32>.size, file)
-            if potentialDirectoryEndTag == UInt32(endOfCentralDirectoryStructSignature) {
-                eocdOffset = UInt64(archiveLength - index)
-                guard let eocd: EndOfCentralDirectoryRecord = Data.readStruct(from: file, at: eocdOffset) else {
-                    return nil
+        guard archiveLength >= minEndOfCentralDirectoryOffset else { return nil }
+        let tailSize = Int(Swift.min(archiveLength, Int64(UInt16.max) + minEndOfCentralDirectoryOffset))
+        let base = archiveLength - Int64(tailSize)
+        guard fseeko(file, base, SEEK_SET) == 0, let tail = try? Data.readChunk(of: tailSize, from: file),
+              tail.count == tailSize else { return nil }
+        for i in 0...(tailSize - EndOfCentralDirectoryRecord.size) {
+            if tail.scanValue(start: i) == UInt32(endOfCentralDirectoryStructSignature) {
+                let eocdOffset = UInt64(base) + UInt64(i)
+                let comment: UInt16 = tail.scanValue(start: i + 20)
+                guard i + EndOfCentralDirectoryRecord.size + Int(comment) == tailSize,
+                      var eocd: EndOfCentralDirectoryRecord = Data.readStruct(from: file, at: eocdOffset, before: UInt64(archiveLength)),
+                      eocd.numberOfDisk == 0, eocd.numberOfDiskStart == 0,
+                      eocd.totalNumberOfEntriesOnDisk == eocd.totalNumberOfEntriesInCentralDirectory else { continue }
+                var zip64EOCD: ZIP64EndOfCentralDirectory?
+                var directoryLimit = eocdOffset
+                let locatorSize = UInt64(ZIP64EndOfCentralDirectoryLocator.size)
+                if eocdOffset >= locatorSize,
+                   let locator: ZIP64EndOfCentralDirectoryLocator = Data.readStruct(from: file, at: eocdOffset - locatorSize, before: eocdOffset) {
+                    let offset = locator.relativeOffsetOfZIP64EOCDRecord
+                    guard offset <= eocdOffset - locatorSize,
+                          UInt64(ZIP64EndOfCentralDirectoryRecord.size) <= eocdOffset - locatorSize - offset,
+                          locator.numberOfDiskWithZIP64EOCDRecordStart == 0, locator.totalNumberOfDisk == 1,
+                          let record: ZIP64EndOfCentralDirectoryRecord = Data.readStruct(from: file, at: offset, before: eocdOffset - locatorSize),
+                          record.sizeOfZIP64EndOfCentralDirectoryRecord == eocdOffset - locatorSize - offset - 12,
+                          record.numberOfDisk == 0, record.numberOfDiskStart == 0,
+                          record.totalNumberOfEntriesOnDisk == record.totalNumberOfEntriesInCentralDirectory,
+                          eocd.totalNumberOfEntriesInCentralDirectory == .max || UInt64(eocd.totalNumberOfEntriesInCentralDirectory) == record.totalNumberOfEntriesInCentralDirectory,
+                          eocd.sizeOfCentralDirectory == .max || UInt64(eocd.sizeOfCentralDirectory) == record.sizeOfCentralDirectory,
+                          eocd.offsetToStartOfCentralDirectory == .max || UInt64(eocd.offsetToStartOfCentralDirectory) == record.offsetToStartOfCentralDirectory else { continue }
+                    zip64EOCD = ZIP64EndOfCentralDirectory(record: record, locator: locator)
+                    directoryLimit = offset
                 }
-                let zip64EOCD = scanForZIP64EndOfCentralDirectory(in: file, eocdOffset: eocdOffset)
+                let start = zip64EOCD?.record.offsetToStartOfCentralDirectory ?? UInt64(eocd.offsetToStartOfCentralDirectory)
+                let size = zip64EOCD?.record.sizeOfCentralDirectory ?? UInt64(eocd.sizeOfCentralDirectory)
+                guard start <= directoryLimit, size <= directoryLimit - start else { continue }
+                if size != directoryLimit - start {
+                    guard hasDirectorySignature(in: file, from: start + size, to: directoryLimit) else { continue }
+                    eocd.hasTrailingSignature = true
+                }
                 return (eocd, zip64EOCD)
             }
-            index += 1
         }
         return nil
     }
 
-    private static func scanForZIP64EndOfCentralDirectory(in file: FILEPointer, eocdOffset: UInt64)
-    -> ZIP64EndOfCentralDirectory? {
-        guard UInt64(ZIP64EndOfCentralDirectoryLocator.size) < eocdOffset else { return nil }
-
-        let locatorOffset = eocdOffset - UInt64(ZIP64EndOfCentralDirectoryLocator.size)
-        guard UInt64(ZIP64EndOfCentralDirectoryRecord.size) < locatorOffset else { return nil }
-
-        let recordOffset = locatorOffset - UInt64(ZIP64EndOfCentralDirectoryRecord.size)
-        guard let locator: ZIP64EndOfCentralDirectoryLocator = Data.readStruct(from: file, at: locatorOffset),
-              let record: ZIP64EndOfCentralDirectoryRecord = Data.readStruct(from: file, at: recordOffset) else {
-            return nil
-        }
-        return ZIP64EndOfCentralDirectory(record: record, locator: locator)
-    }
 }
 
 extension Archive.EndOfCentralDirectoryRecord {

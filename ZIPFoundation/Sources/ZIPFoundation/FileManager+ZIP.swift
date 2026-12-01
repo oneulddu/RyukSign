@@ -99,38 +99,7 @@ extension FileManager {
             throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: sourceURL.path])
         }
         let archive = try Archive(url: sourceURL, accessMode: .read, pathEncoding: pathEncoding)
-        var totalUnitCount = Int64(0)
-        if let progress = progress {
-            totalUnitCount = archive.reduce(0, { $0 + archive.totalUnitCountForReading($1) })
-            progress.totalUnitCount = totalUnitCount
-        }
-
-        for entry in archive {
-            let path = pathEncoding == nil ? entry.path : entry.path(using: pathEncoding!)
-            let entryURL = destinationURL.appendingPathComponent(path)
-            guard entryURL.isContained(in: destinationURL) else {
-                throw CocoaError(.fileReadInvalidFileName,
-                                 userInfo: [NSFilePathErrorKey: entryURL.path])
-            }
-            let crc32: CRC32
-            if let progress = progress {
-                let entryProgress = archive.makeProgressForReading(entry)
-                progress.addChild(entryProgress, withPendingUnitCount: entryProgress.totalUnitCount)
-                crc32 = try archive.extract(entry, to: entryURL,
-                                            skipCRC32: skipCRC32, allowUncontainedSymlinks: allowUncontainedSymlinks,
-                                            progress: entryProgress)
-            } else {
-                crc32 = try archive.extract(entry, to: entryURL,
-                                            skipCRC32: skipCRC32, allowUncontainedSymlinks: allowUncontainedSymlinks)
-            }
-
-            func verifyChecksumIfNecessary() throws {
-                if skipCRC32 == false, crc32 != entry.checksum {
-                    throw Archive.ArchiveError.invalidCRC32
-                }
-            }
-            try verifyChecksumIfNecessary()
-        }
+        try archive.extractAll(to: destinationURL, skipCRC32: skipCRC32, allowUncontainedSymlinks: allowUncontainedSymlinks, progress: progress)
     }
 
     // MARK: - Helpers
@@ -150,70 +119,23 @@ extension FileManager {
         try self.createDirectory(at: parentDirectoryURL, withIntermediateDirectories: true, attributes: nil)
     }
 
-    func transferAttributes(from entry: Entry, toItemAtURL url: URL) throws {
-        let attributes = FileManager.attributes(from: entry)
-        switch entry.type {
-        case .directory, .file:
-            try self.setAttributes(attributes, ofItemAtURL: url)
-        case .symlink:
-            try self.setAttributes(attributes, ofItemAtURL: url, traverseLink: false)
-        }
-    }
-
-    func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtURL url: URL, traverseLink: Bool = true) throws {
-        // `FileManager.setAttributes` traverses symlinks and applies the attributes to
-        // the symlink destination. Since we want to be able to create symlinks where
-        // the destination isn't available (yet), we want to directly apply entry attributes
-        // to the symlink (vs. the destination file).
-        guard traverseLink == false else {
-            try self.setAttributes(attributes, ofItemAtPath: url.path)
-            return
-        }
-
-#if os(macOS) || os(iOS) || os(tvOS) || os(visionOS) || os(watchOS)
-        guard let posixPermissions = attributes[.posixPermissions] as? NSNumber else {
-            throw Entry.EntryError.missingPermissionsAttributeError
-        }
-
-        try self.setSymlinkPermissions(posixPermissions, ofItemAtURL: url)
-
-        guard let modificationDate = attributes[.modificationDate] as? Date else {
-            throw Entry.EntryError.missingModificationDateAttributeError
-        }
-
-        try self.setSymlinkModificationDate(modificationDate, ofItemAtURL: url)
-#else
-        // Since non-Darwin POSIX platforms ignore permissions on symlinks and swift-corelibs-foundation
-        // currently doesn't support setting the modification date, this codepath is currently a no-op
-        // on these platforms.
-        return
-#endif
-    }
-
-    func setSymlinkPermissions(_ posixPermissions: NSNumber, ofItemAtURL url: URL) throws {
-        let fileSystemRepresentation = self.fileSystemRepresentation(withPath: url.path)
-        let modeT = posixPermissions.uint16Value
-        guard lchmod(fileSystemRepresentation, mode_t(modeT)) == 0 else {
-            throw POSIXError(errno, path: url.path)
-        }
-    }
-
-    func setSymlinkModificationDate(_ modificationDate: Date, ofItemAtURL url: URL) throws {
-        let fileSystemRepresentation = self.fileSystemRepresentation(withPath: url.path)
-        var fileStat = stat()
-        guard lstat(fileSystemRepresentation, &fileStat) == 0 else {
-            throw POSIXError(errno, path: url.path)
-        }
-
-        let accessDate = fileStat.lastAccessDate
-        let array = [
-            timeval(timeIntervalSince1970: accessDate.timeIntervalSince1970),
-            timeval(timeIntervalSince1970: modificationDate.timeIntervalSince1970)
-        ]
-        try array.withUnsafeBufferPointer {
-            guard lutimes(fileSystemRepresentation, $0.baseAddress) == 0 else {
-                throw POSIXError(errno, path: url.path)
-            }
+    func transferAttributes(from entry: Entry, parent: Int32, leaf: String) throws {
+        let attributes = entry.fileAttributes
+        guard let permissions = attributes[.posixPermissions] as? NSNumber else { throw Entry.EntryError.missingPermissionsAttributeError }
+        #if !canImport(Darwin)
+        if entry.type == .symlink { return }
+        #endif
+        guard fchmodat(parent, leaf, mode_t(permissions.uint16Value), AT_SYMLINK_NOFOLLOW) == 0 else { throw POSIXError(errno, path: leaf) }
+        if let date = attributes[.modificationDate] as? Date {
+            var info = stat()
+            guard fstatat(parent, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw POSIXError(errno, path: leaf) }
+            #if canImport(Darwin)
+            let access = info.st_atimespec
+            #else
+            let access = info.st_atim
+            #endif
+            let times = [access, timespec(tv_sec: Int(date.timeIntervalSince1970), tv_nsec: 0)]
+            guard utimensat(parent, leaf, times, AT_SYMLINK_NOFOLLOW) == 0 else { throw POSIXError(errno, path: leaf) }
         }
     }
 
@@ -346,28 +268,4 @@ extension CocoaError {
 
 #endif
 #endif
-}
-
-public extension URL {
-
-    func isContained(in parentDirectoryURL: URL) -> Bool {
-        // Ensure this URL is contained in the passed in URL
-        let parentDirectoryURL = URL(fileURLWithPath: parentDirectoryURL.path, isDirectory: true).standardized
-        // Maliciously crafted ZIP files can contain entries using a prepended path delimiter `/` in combination
-        // with the parent directory shorthand `..` to bypass our containment check.
-        // When a malicious entry path like e.g. `/../secret.txt` gets appended to the destination
-        // directory URL (e.g. `file:///tmp/`), the resulting URL `file:///tmp//../secret.txt` gets expanded
-        // to `file:///tmp/secret` when using `URL.standardized`. This URL would pass the check performed
-        // in `isContained(in:)`.
-        // Lower level API like POSIX `fopen` - which is used at a later point during extraction - expands
-        // `/tmp//../secret.txt` to `/secret.txt` though. This would lead to an escape to the parent directory.
-        // To avoid that, we replicate the behavior of `fopen`s path expansion and replace all double delimiters
-        // with single delimiters.
-        // More details: https://github.com/weichsel/ZIPFoundation/issues/281
-        let sanitizedEntryPathURL: URL = {
-            let sanitizedPath = self.path.replacingOccurrences(of: "//", with: "/")
-            return URL(fileURLWithPath: sanitizedPath)
-        }()
-        return sanitizedEntryPathURL.standardized.absoluteString.hasPrefix(parentDirectoryURL.absoluteString)
-    }
 }

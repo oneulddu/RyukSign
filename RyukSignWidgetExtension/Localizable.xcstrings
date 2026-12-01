@@ -1,6 +1,26 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%lld app updates" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "앱 업데이트 %lld개"
+          }
+        }
+      }
+    },
+    "App Updates" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "앱 업데이트"
+          }
+        }
+      }
+    },
     "Done" : {
       "localizations" : {
         "ko" : {
@@ -37,6 +57,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "가져오는 중"
+          }
+        }
+      }
+    },
+    "No public app updates" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "공개 앱 업데이트 없음"
+          }
+        }
+      }
+    },
+    "Open RyukSign" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RyukSign 열기"
           }
         }
       }
@@ -81,12 +121,32 @@
         }
       }
     },
+    "RyukSign" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RyukSign"
+          }
+        }
+      }
+    },
     "Signing" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "서명 중"
+          }
+        }
+      }
+    },
+    "Updates from your public sources." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "공개 소스의 앱 업데이트를 표시합니다."
           }
         }
       }

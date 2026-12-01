@@ -40,24 +40,7 @@ struct LibraryAppMenu: View {
 
 		if let bundleId = app.originalIdentifier ?? app.identifier {
 			Button(.localized("View on App Store"), systemImage: "bag") {
-				AppStoreHelper.openAppStore(for: bundleId) { result in
-					switch result {
-					case .success:
-						break
-					case .failure(let error):
-						let alert = UIAlertController(
-							title: .localized("App Store"),
-							message: error.localizedDescription,
-							preferredStyle: .alert
-						)
-						alert.addAction(UIAlertAction(title: .localized("OK"), style: .default))
-
-						if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-						   let viewController = windowScene.windows.first?.rootViewController {
-							viewController.present(alert, animated: true)
-						}
-					}
-				}
+				AppStoreHelper.openAppStore(for: bundleId)
 			}
 		}
 

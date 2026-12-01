@@ -23,7 +23,18 @@ final class AppOrigins: @unchecked Sendable {
 	private let _url = URL.applicationSupportDirectory.appendingPathComponent("AppOrigins.json")
 
 	private init() {
-		_origins = (try? JSONDecoder().decode([String: AppOrigin].self, from: Data(contentsOf: _url))) ?? [:]
+		_origins = Self.read(_url)
+	}
+
+	private static func read(_ url: URL) -> [String: AppOrigin] {
+		(try? JSONDecoder().decode([String: AppOrigin].self, from: Data(contentsOf: url))) ?? [:]
+	}
+
+	func persisted() throws -> [String: AppOrigin] {
+		try _lock.withLock {
+			do { return try JSONDecoder().decode([String:AppOrigin].self, from:Data(contentsOf:_url)).filter { _origins[$0.key] == $0.value } }
+			catch let e as CocoaError where e.code == .fileReadNoSuchFile { return [:] }
+		}
 	}
 
 	var all: [String: AppOrigin] {
@@ -44,17 +55,17 @@ final class AppOrigins: @unchecked Sendable {
 	}
 
 	private func _mutate(_ change: (inout [String: AppOrigin]) -> Void) {
-		let changed = _lock.withLock {
+		let additionsOnly: Bool? = _lock.withLock {
 			let before = _origins
 			change(&_origins)
-			guard before != _origins, let data = try? JSONEncoder().encode(_origins) else { return false }
+			guard before != _origins, let data = try? JSONEncoder().encode(_origins) else { return nil }
 
 			try? FileManager.default.createDirectory(at: _url.deletingLastPathComponent(), withIntermediateDirectories: true)
 			try? data.write(to: _url, options: .atomic)
-			return true
+			return before.allSatisfy { _origins[$0.key] == $0.value }
 		}
-		if changed {
-			NotificationCenter.default.post(name: Self.didChange, object: nil)
+		if let additionsOnly {
+			NotificationCenter.default.post(name: Self.didChange, object: nil, userInfo: ["additionsOnly": additionsOnly])
 		}
 	}
 }

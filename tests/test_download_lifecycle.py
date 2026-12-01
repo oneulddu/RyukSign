@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import sys
-from test_source_updates import declaration
+from test_source_updates import declaration, production, network_sources
 
 root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 source = (root / 'RyukSign/Backend/Observable/DownloadManager.swift').read_text()
@@ -16,8 +16,10 @@ def between(first, following):
     return source[start:source.index(following, start)]
 
 methods = between('\tfunc startDownload(', '\n\tfunc startArchive(')
+methods = methods[:methods.index('\t@MainActor func startGitHubDownload')]
 methods += between('\tfunc getDownloadTask(', '\n\tvar nonManualDownloads:')
 methods += between('\tfunc pauseDownload(', '\n\tfunc pauseAllDownloads(')
+methods += '\n' + declaration(source,'func resumeDownload(') + '\n'
 methods += between('\tfunc getDownloadIndex(', '\n\tfunc getDownloadTask(')
 methods += between('\tfunc handlePackageFile(', '\n}\n\n// MARK: - Source Apps')
 delegates = (root / 'RyukSign/Backend/Observable/DownloadManager+Delegates.swift').read_text()
@@ -26,7 +28,11 @@ last = delegates.index('\tfunc urlSession(_ session: URLSession, task: URLSessio
 callbacks = delegates[first:last]
 terminal = declaration(delegates, '\tfunc urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError')
 callbacks += terminal.replace('func urlSession(', 'func terminalCompletion(', 1)
+callbacks += "\n" + declaration(delegates, "func pauseForNetworkError(")
 auto_sign = (root / 'RyukSign/Backend/Observable/AutoSignManager.swift').read_text().replace('import SwiftUI', '')
+batch_sign = production('RyukSign/Backend/Observable/BatchJobRunner.swift', ('SwiftUI',))
+fr = production('RyukSign/Utilities/FR.swift')
+signing = fr[fr.index('\t@MainActor static func signPackageFile('):fr.index('\tstatic func handleCertificateFiles(')]
 download_model = (root / 'RyukSign/Backend/Observable/Download.swift').read_text()
 staging = download_model[download_model.index('\t/// Owned by this Download instance'):download_model.index('\tlet id: String')]
 staging += declaration(download_model, '\tfunc stageFile(').replace('func stageFile(', 'func stageAfterLookup(')
@@ -38,6 +44,9 @@ payload = bytes(range(256)) * 256
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         (record_directory / self.path.strip('/')).touch()
+        if self.path == '/remaining-primary':
+            self.send_error(404)
+            return
         self.send_response(200)
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
@@ -51,6 +60,7 @@ class Handler(BaseHTTPRequestHandler):
 
 program = r'''
 import Foundation
+import Combine
 // Production cancelDownload removes saved resume data from Documents. Keep that I/O isolated.
 final class FileManager {
  static let `default`=FileManager()
@@ -77,21 +87,28 @@ final class UNUserNotificationCenter {
  func removeDeliveredNotifications(withIdentifiers:[String]) {}
 }
 final class AppDelegate { static var submissions=0; func submitContinuedProcessingTask() {Self.submissions+=1} }
-enum RyukSignAPI { static func applyAuthHeaders(to request: inout URLRequest) {} }
-struct AppInfoPresentable { let version: String }
+enum RyukSignAPI { static func applyAuthHeaders(to request: inout URLRequest) {}; static func isPremiumSource(_ url:URL)->Bool {false} }
+struct AppOrigin {let source:String; let appID:String?; let name:String?; let version:String?}
+struct AppInfoPresentable {
+ let version: String
+ var name: String? { version }; var uuid: String? { version }; var isSigned: Bool { false }
+}
 typealias Signed = AppInfoPresentable
+typealias UIImage = URL
 struct CertificatePair {}
 struct Options {
  enum SigningOption {case `default`, custom}
  let signingOption = SigningOption.custom
  let post_installAppAfterSigned = true
+ let post_deleteAppAfterSigned = false
  static let batchBase = Options()
  func resolved(for app:AppInfoPresentable)->Self {self}
 }
 class OptionsManager {static let shared = OptionsManager(); let options = Options()}
 class Storage {
+ func committedAuthorityRows() throws -> PremiumAuthority.Rows { .init(transactionID:nil,witnesses:[]) }
  static let shared = Storage()
- func getCertificate(for index:Int)->CertificatePair? {nil}
+ func selectedCertificate()->CertificatePair? {nil}
  func deleteApp(for app:AppInfoPresentable) {}
 }
 class InstallQueue {
@@ -99,38 +116,80 @@ class InstallQueue {
  var installs:[String] = []
  func enqueue(_ app:Signed) {installs.append(app.version)}
 }
-enum FR {
+struct BackgroundTaskManager {
+ let taskName:String, expirationTitle:String, expirationBody:String
+ func start() {}; func stop() {}
+}
+struct SigningLog {
+ static let shared = Self()
+ func reset() {}; func error(_ msg:String) {}; func success(_ msg:String) {}; func info(_ msg:String) {}
+}
+struct AppCompatibilityError: Error { let issues:[AppCompatibility.Issue] }
+enum AppCompatibility {
+ struct Issue { let message:String; func isBlocking(for option: Options.SigningOption)->Bool { false } }
+ static func issues(for app:AppInfoPresentable, certificate:CertificatePair?, options:Options) async -> [Issue] { [] }
+}
+enum SigningFileHandlerError: Error { case appNotFound }
+enum LibraryReplacement {
+ static func signingIsDurable(_ app:AppInfoPresentable)->Bool { app.version == "held-batch" }
+}
+@MainActor final class SigningHandler {
+ static var priorCopies = Set(["v2","held-sign","live-sign","held-batch"])
  static var signs:[String] = []
- static var finishHeldSign:(()->Void)?
- static func signPackageFile(_ app:AppInfoPresentable,using options:Options,icon:URL?,certificate:CertificatePair?,
-                             completion:@escaping (Result<Signed,Error>)->Void) {
-  signs.append(app.version)
-  if app.version == "held-sign" {finishHeldSign = {completion(.success(app))}}
-  else {completion(.success(app))}
+ static var releaseCleanup:CheckedContinuation<Void,Never>?
+ let app:AppInfoPresentable; var signedApp:Signed?; var appCertificate:CertificatePair?; var appIcon:UIImage?
+ init(app:AppInfoPresentable,options:Options) { self.app = app }
+ func copy() async throws {}
+ func modify() async throws { Self.signs.append(app.version); signedApp = app }
+ func clean() async throws {
+  if app.version.hasPrefix("held-") { await withCheckedContinuation { Self.releaseCleanup = $0 } }
  }
- static func handlePackageFile(_ url:URL, download:Download, completion:@escaping (Result<AppInfoPresentable,Error>)->Void) {
+ func commitDurableOutput(_ app:Signed) { Self.priorCopies.remove(app.version) }
+}
+struct AppInstaller {
+ enum Outcome { case cancelled }
+ let app:AppInfoPresentable
+ func stop() {}; func start(completion:(Result<Outcome,Error>)->Void) { fatalError("Cancelled batch installed an app") }
+}
+enum InstallCleanup { static func stage(_ app:AppInfoPresentable) {} }
+enum FR {
+''' + signing + r'''
+ enum Policy {case userImport}
+ static func handlePackageFile(_ url:URL, policy:Policy, download:Download, completion:@escaping (Result<AppInfoPresentable,Error>)->Void) {
   do { download.importedBytes = try Data(contentsOf:url) } catch { completion(.failure(error)); return }
   let app = AppInfoPresentable(version:download.fileName)
   download.importSucceeded = { completion(.success(app)) }
+  download.importFailed = { completion(.failure(NSError(domain:"fixture", code:1, userInfo:[NSLocalizedDescriptionKey:"sensitive expected/actual metadata"]))) }
  }
 }
-''' + auto_sign + r'''
+''' + auto_sign + batch_sign + r'''
 enum Toast {
  enum Duration { case sticky }
  static func success(_ value:String,systemImage:String) {}
  static func error(_ value:String,duration:Duration) {}
 }
-extension String { static func localized(_ value:String)->String {value} }
+extension String { static func localized(_ value:String, arguments:CVarArg...)->String {value} }
 class UINotificationFeedbackGenerator { enum Kind { case error }; func notificationOccurred(_ kind:Kind) {} }
 class ErrorDelegate { func showUIErrorMessage(title:String,message:String) {} }
+struct PublicAcquisition: Equatable {}
+struct PublicCatalog {
+ static func committed() throws -> Self { Self() }
+ func publicPath(_ path:[URL]) -> Bool { path.allSatisfy { $0.scheme == "https" } }
+}
 final class Download {
+ var acquisition:PublicAcquisition?
+ var assetTrace:CatalogRedirectTrace?, completedAssetPath:[URL]?
+ var premiumAttempt:PremiumAuthority.AttemptKind?
  let id: String; let url: URL; var isActive=false; var isPaused=false; var task:URLSessionDownloadTask?
  var action: AutoSignManager.Action?; var isImporting=false; var isSigning=false; var pendingFileURL:URL?
- var importedBytes:Data?; var importSucceeded:(()->Void)?
+ var importedBytes:Data?; var importSucceeded:(()->Void)?, importFailed:(()->Void)?
  var fileName:String { url.lastPathComponent }
  var resumeData:Data?
+ let resumeID=UUID()
+ var freshOnResume=false, resumeClosed=false
+ var browserDownloadURL:URL?, nextRequests:RepositoryRequests?, resumedRequests:RepositoryRequests?, resumedReleaseLookup:RepositoryRequests?, preparation:Task<Void,Never>?
  var beforeStaging:(()->Void)?
-''' + staging + r'''
+''' + staging + "\n" + declaration(download_model, "func recordAssetHop(") + r'''
  var bytesDownloaded:Int64=0; var totalBytes:Int64=0; var progress:Double=0; var unpackageProgress:Double=0
  func stageFile(at location:URL,suggestedFilename:String?) throws ->URL {
   beforeStaging?()
@@ -139,20 +198,24 @@ final class Download {
  init(id:String,url:URL,appName:String?,appDescription:String?) { self.id=id; self.url=url }
 }
 final class DownloadManager:NSObject,URLSessionDownloadDelegate,@unchecked Sendable {
+ func requestNotificationPermissions() {}
  var downloads:[Download]=[]; var liveStarts=0; var isAppInBackground=false; let objectWillChange=Pulse()
  var _foregroundSession:URLSession!; var _backgroundSession:URLSession!
  let completed=DispatchSemaphore(value:0)
+ var onCompletion:(()->Void)?
  let lock=NSLock(); var failure:Error?
  var completedDownloadNames:[String]=[]; var errorDelegate:ErrorDelegate?
  var downloadActivity:Any?; var finishedDownloadingIDs=Set<String>(); var allActivityDownloads:[String:Int]=[:]
  var lastUpdateTime=Date(); var updateThrottle:TimeInterval=2
- func saveResumeData(for download:Download) {}
+ let resumeStore=DownloadResumeStore(caches:URL(fileURLWithPath:CommandLine.arguments[2]),documents:URL(fileURLWithPath:CommandLine.arguments[2]))
+''' + declaration(source,"func saveResumeData(") + "\n" + declaration(source,"func closeResumeData(") + r'''
  func releaseKeepAliveIfIdle() {}
  func endLiveActivity() {}
  func forceNextProgressUpdate() {}
  func updateLiveActivity(activeDownloads:[Download]) {}
  func sendCompletionNotification(for download:Download,status:String) {}
- func sendSystemNotification(title:String,body:String,identifier:String) {}
+ var notifications:[(String,String)] = []
+ func sendSystemNotification(title:String,body:String,identifier:String) {notifications.append((title,body))}
  func updateLiveActivityWithPausedState(activeDownloads:[Download]) {}
  func showUIErrorMessage(for download:Download,error:NSError) {}
  func beginImport(for download:Download) {download.isImporting=true}
@@ -165,11 +228,12 @@ final class DownloadManager:NSObject,URLSessionDownloadDelegate,@unchecked Senda
   _foregroundSession=URLSession(configuration:c,delegate:self,delegateQueue:nil)
   _backgroundSession=_foregroundSession
  }
- func resumeDownload(_ d:Download) {} ; func startProgressTimer() {}; func ensureKeepAlive() {}; func startLiveActivityIfNeeded() { liveStarts+=1 }
+ func startProgressTimer() {}; func ensureKeepAlive() {}; func startLiveActivityIfNeeded() { liveStarts+=1 }
 ''' + methods + '\n' + callbacks + r'''
  func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?) {
   terminalCompletion(session,task:task,didCompleteWithError:error)
   lock.lock(); failure=error; lock.unlock(); completed.signal()
+  onCompletion?()
  }
 }
 let base=CommandLine.arguments[1]
@@ -256,14 +320,40 @@ do {
   try manager.handlePackageFile(url:staged,dl:d)
   d.importSucceeded?()
  }
- let queuedBehindSigner=waitFor { FR.finishHeldSign != nil && queued.isSigning && live.isSigning }
+ let queuedBehindSigner=waitFor { MainActor.assumeIsolated { SigningHandler.releaseCleanup != nil } && queued.isSigning && live.isSigning }
  manager.cancelDownload(held)
  manager.cancelDownload(queued)
- FR.finishHeldSign?()
+ MainActor.assumeIsolated { SigningHandler.releaseCleanup!.resume(); SigningHandler.releaseCleanup = nil }
  let drained=waitFor {manager.completedDownloadNames.contains("live-sign")}
- let signOK=queuedBehindSigner && drained && FR.signs == ["v2","held-sign","live-sign"] && InstallQueue.shared.installs == ["v2","live-sign"]
- print("\(signOK ? "PASS":"FAIL") cancelled queued and in-flight signing: signed=\(FR.signs), installed=\(InstallQueue.shared.installs)")
+ let signOK=queuedBehindSigner && drained && MainActor.assumeIsolated {
+  SigningHandler.signs == ["v2","held-sign","live-sign"] && SigningHandler.priorCopies == ["held-sign","held-batch"]
+ } && InstallQueue.shared.installs == ["v2","live-sign"]
+ print("\(signOK ? "PASS":"FAIL") cancellation during cleanup preserved the prior copy and skipped install")
  if !signOK {failures+=1}
+
+ let batch = MainActor.assumeIsolated {
+  BatchJobRunner(apps:[AppInfoPresentable(version:"held-batch")],mode:.signAndInstall,options:Options(),certificate:nil)
+ }
+ Task { @MainActor in await batch.run() }
+ precondition(waitFor { MainActor.assumeIsolated { SigningHandler.releaseCleanup != nil } })
+ MainActor.assumeIsolated {
+  batch.cancel()
+  SigningHandler.releaseCleanup!.resume()
+  SigningHandler.releaseCleanup = nil
+ }
+ precondition(waitFor { MainActor.assumeIsolated { batch.isFinished } })
+ MainActor.assumeIsolated {
+  precondition(batch.items[0].state == .skipped && SigningHandler.priorCopies.contains("held-batch"),
+               "Cancelled batch committed the signed result")
+ }
+
+ let privateImport=version("private-filename","verification")
+ manager.isAppInBackground=true
+ try manager.handlePackageFile(url:staged,dl:privateImport)
+ privateImport.importFailed?()
+ precondition(manager.notifications.contains { !$0.0.isEmpty && !($0.0+$0.1).contains("sensitive") && !($0.0+$0.1).contains("private-filename") },
+              "Background import failure exposed metadata or had no notification")
+ manager.isAppInBackground=false
 
  for code in [URLError.cannotFindHost, .badServerResponse] {
   let failed=version("failed","listing")
@@ -283,13 +373,34 @@ do {
  if !cleaned {failures+=1}
  manager._foregroundSession.invalidateAndCancel()
 }
-exit(failures==0 ? 0:1)
+let resumedManager=DownloadManager()
+let original=URL(string:base+"/already-denied")!
+let resumedDownload=Download(id:"resume",url:original,appName:nil,appDescription:nil)
+resumedDownload.isPaused=true
+resumedDownload.resumedRequests=try RepositoryRequests(primary:RepositoryAttempt(URL(string:base+"/remaining-primary")!,cacheable:false),
+                                                       fallbacks:[RepositoryAttempt(URL(string:base+"/remaining-tail")!,cacheable:false)])
+resumedManager.downloads=[resumedDownload]
+resumedManager.onCompletion={
+ DispatchQueue.main.async {
+  let ok = resumedDownload.importedBytes == expected && !FileManager.default.fileExists(atPath:records+"/already-denied")
+  print("\(ok ? "PASS":"FAIL") paused transfer resumes the suffix without restarting the original URL")
+  resumedManager._foregroundSession.invalidateAndCancel()
+  exit(failures==0 && ok ? 0:1)
+ }
+}
+resumedManager.resumeDownload(resumedDownload)
+RunLoop.main.run()
 '''
 server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
 try:
     with tempfile.TemporaryDirectory(prefix='ryuksign-download-start-') as directory:
-        work = Path(directory); (work / 'Check.swift').write_text(program)
+        work = Path(directory)
+        network = network_sources() + [production("NimbleKit/Sources/NimbleJSON/NBFetchService.swift"),
+             production("RyukSign/Backend/GitHub/GitHubClient.swift", ("NimbleJSON",)),
+             production("RyukSign/Backend/GitHub/DownloadTransport.swift", ("NimbleJSON",)),
+             production("RyukSign/Backend/GitHub/DownloadResumeStore.swift").replace("FileManager.default","Foundation.FileManager.default")]
+        (work / 'Check.swift').write_text("\n".join(network + [program]))
         subprocess.run(['swiftc', '-swift-version', '5', str(work / 'Check.swift'), '-o', str(work / 'check')], check=True)
         subprocess.run([str(work / 'check'), f'http://127.0.0.1:{server.server_port}', str(record_directory)], check=True, timeout=25)
 finally:

@@ -161,7 +161,18 @@ struct TweakVersion: Codable, Identifiable, Equatable {
 	var primaryComponent: TweakComponent? { components.first }
 	/// Drives the row icon.
 	var fileType: TweakFileType { primaryComponent?.fileType ?? .other }
-	var fileSize: Int64 { components.reduce(0) { $0 + $1.fileSize } }
+	var componentSize: (bytes: Int64, isValid: Bool) {
+		var bytes: Int64 = 0
+		var isValid = true
+		for component in components {
+			guard component.fileSize >= 0 else { isValid = false; continue }
+			let (sum, overflow) = bytes.addingReportingOverflow(component.fileSize)
+			if overflow { return (.max, false) }
+			bytes = sum
+		}
+		return (bytes, isValid)
+	}
+	var fileSize: Int64 { componentSize.bytes }
 	var enabledComponents: [TweakComponent] { components.filter { $0.isEnabled } }
 	/// Single file name, or "N files".
 	var displaySummary: String {

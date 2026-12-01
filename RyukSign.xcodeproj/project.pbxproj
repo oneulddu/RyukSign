@@ -89,6 +89,7 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Backend/Observable/DownloadProgressAttributes.swift,
+				Backend/Observable/UpdatesEnvelope.swift,
 			);
 			target = 3A2F0EE42E96DA5A009DE4CE /* RyukSignWidgetExtensionExtension */;
 		};

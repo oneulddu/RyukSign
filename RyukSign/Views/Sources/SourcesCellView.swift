@@ -111,7 +111,8 @@ extension SourcesCellView {
 	@ViewBuilder
 	private func _actions(for source: AltSource) -> some View {
 		Button(.localized("Delete"), systemImage: "trash", role: .destructive) {
-			Storage.shared.deleteSource(for: source)
+			do { try Storage.shared.deleteSource(for: source) }
+			catch { Toast.error(error.localizedDescription, duration: .sticky) }
 		}
 	}
 

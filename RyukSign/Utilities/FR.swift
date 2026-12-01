@@ -8,25 +8,32 @@
 import Foundation.NSURL
 import UIKit.UIImage
 import ZsignC
+import ZIPFoundation
 import NimbleJSON
 import AltSourceKit
 import IDeviceSwift
 import OSLog
 
 enum FR {
-	static func handlePackageFile(
+	@discardableResult static func handlePackageFile(
 		_ ipa: URL,
+		policy: ArchiveImportPolicy,
 		download: Download? = nil,
+		replaceOlderEligible: Bool = false,
 		completion: @escaping (Result<AppInfoPresentable, Error>) -> Void
-	) {
+	) -> Task<Void, Never> {
 		Task.detached {
-			let handler = AppFileHandler(file: ipa, download: download)
+			let handler = AppFileHandler(file: ipa, policy: policy, download: download)
 			
 			do {
+				try Task.checkCancellation()
 				try await handler.copy()
+				try Task.checkCancellation()
 				try await handler.extract()
+				try Task.checkCancellation()
 				try await handler.move()
-				let app = try await handler.addToDatabase()
+				try Task.checkCancellation()
+				let app = try await handler.register(replaceOlderEligible: replaceOlderEligible)
 				try? await handler.clean()
 				await MainActor.run {
 					completion(.success(app))
@@ -34,6 +41,10 @@ enum FR {
 			} catch {
 				try? await handler.clean()
 				await MainActor.run {
+					if let notice = error as? VerificationNotice {
+						let presented = VerificationWarningView.present(notice)
+						download?.verificationExplanationPresented = presented
+					}
 					completion(.failure(error))
 				}
 			}
@@ -47,44 +58,63 @@ enum FR {
 		certificate: CertificatePair?,
 		completion: @escaping (Result<Signed, Error>) -> Void
 	) {
-		Task.detached {
-			let log = SigningLog.shared
-			log.reset()
-			log.info(.localized("Preparing to sign %@", arguments: app.name ?? .localized("app")))
-
-			let keepAlive = BackgroundTaskManager(
-				taskName: "Signing",
-				expirationTitle: .localized("Signing continuing"),
-				expirationBody: .localized("The signing will continue when you reopen the app")
-			)
-			await MainActor.run { keepAlive.start() }
-			defer { Task { @MainActor in keepAlive.stop() } }
-
-			let handler = SigningHandler(app: app, options: options)
-			handler.appCertificate = certificate
-			handler.appIcon = icon
-
-			do {
-				try await handler.copy()
-				try await handler.modify()
-				try? await handler.clean()
-
-				guard let signed = handler.signedApp else {
-					throw SigningFileHandlerError.appNotFound
-				}
-
-				log.success(.localized("Signed successfully"))
-				await MainActor.run {
-					completion(.success(signed))
-				}
-			} catch {
-				try? await handler.clean()
-				log.error(error.localizedDescription)
-				await MainActor.run {
-					completion(.failure(error))
-				}
-			}
+		Task { @MainActor in
+			completion(await signPackageFile(app, using: options, icon: icon, certificate: certificate, isCancelled: { false }))
 		}
+	}
+
+	@MainActor static func signPackageFile(
+		_ app: AppInfoPresentable,
+		using options: Options,
+		icon: UIImage?,
+		certificate: CertificatePair?,
+		replacesScratchInput: Bool = false,
+		isCancelled: () -> Bool,
+		onSigned: (Signed) -> Void = { _ in }
+	) async -> Result<Signed, Error> {
+		let log = SigningLog.shared
+		log.reset()
+		let name = app.name ?? .localized("app")
+		log.info(.localized("Preparing to sign %@", arguments: name))
+		let issues = await AppCompatibility.issues(for: app, certificate: certificate, options: options)
+		let blocking = issues.filter { $0.isBlocking(for: options.signingOption) }
+		if !blocking.isEmpty {
+			let error = AppCompatibilityError(issues: blocking)
+			log.error(error.localizedDescription)
+			return .failure(error)
+		}
+		for warning in issues { log.info(warning.message) }
+
+		let keepAlive = BackgroundTaskManager(
+			taskName: "Signing",
+			expirationTitle: .localized("Signing continuing"),
+			expirationBody: .localized("The signing will continue when you reopen the app")
+		)
+		keepAlive.start()
+		defer { keepAlive.stop() }
+
+		let handler = SigningHandler(app: app, options: options)
+		handler.appCertificate = options.signingOption == .default ? certificate : nil
+		handler.appIcon = icon
+
+		do {
+			try await handler.copy()
+			try await handler.modify()
+		} catch {
+			try? await handler.clean()
+			log.error(error.localizedDescription)
+			return .failure(error)
+		}
+
+		try? await handler.clean()
+		guard !Task.isCancelled, !isCancelled() else { return .failure(CancellationError()) }
+		guard let signed = handler.signedApp else { return .failure(SigningFileHandlerError.appNotFound) }
+		if replacesScratchInput || LibraryReplacement.signingIsDurable(app) {
+			handler.commitDurableOutput(signed)
+		}
+		onSigned(signed)
+		log.success(.localized("Signed successfully"))
+		return .success(signed)
 	}
 	
 	static func handleCertificateFiles(
@@ -158,18 +188,30 @@ enum FR {
 	}
 
 	static func refreshSSLCertificatesIfStale() {
-		let crt = URL.documentsDirectory.appendingPathComponent("server.crt")
-		let modified = try? crt.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-		guard Date().timeIntervalSince(modified ?? .distantPast) > 7 * 24 * 60 * 60 else { return }
+		DispatchQueue.global(qos: .utility).async {
+			let checkedAt = UserDefaults.standard.object(forKey: _sslCheckedKey) as? Date ?? .distantPast
+			let expiry = ServerInstaller.certificatePair().map { ServerInstaller.certificateExpiry($0.crt) } ?? .distantPast
+			guard
+				Date().timeIntervalSince(checkedAt) > 24 * 60 * 60
+				|| expiry < Date().addingTimeInterval(14 * 24 * 60 * 60)
+			else {
+				return
+			}
 
-		_fetchSSLCertificates { success in
-			if !success { FileLogger.error("SSL certificate refresh failed", category: "install") }
+			_fetchSSLCertificates { success in
+				if !success { FileLogger.error("SSL certificate refresh failed", category: "install") }
+			}
 		}
 	}
 
+	private static let _sslCheckedKey = "RyukSign.sslCheckedAt"
+
 	private static func _fetchSSLCertificates(completion: @escaping (Bool) -> Void) {
 		NBFetchService().fetch(from: "https://ryuksign-install.ryuksign.workers.dev/pack.json") { (result: Result<ServerView.ServerPackModel, Error>) in
-			guard case .success(let pack) = result else {
+			guard
+				case .success(let pack) = result,
+				ServerInstaller.certificateExpiry(pem: pack.cert) > Date()
+			else {
 				completion(false)
 				return
 			}
@@ -178,6 +220,7 @@ enum FR {
 				try FileManager.forceWrite(content: pack.key, to: "server.pem")
 				try FileManager.forceWrite(content: [pack.cert, pack.ca].joined(separator: "\n"), to: "server.crt")
 				try FileManager.forceWrite(content: pack.info.domains.commonName, to: "commonName.txt")
+				UserDefaults.standard.set(Date(), forKey: _sslCheckedKey)
 				completion(true)
 			} catch {
 				completion(false)
@@ -185,49 +228,46 @@ enum FR {
 		}
 	}
 	
-	static func handleSource(
+	@MainActor static func handleSource(
 		_ urlString: String,
 		showAlerts: Bool = true,
-		competion: @escaping (Result<String, Error>) -> Void
+		allowGitHubRepository: Bool = true,
+		completion: @escaping (Result<String, Error>) -> Void
 	) {
-		guard let url = URL(string: urlString) else {
-			let error = NSError(domain: "Feather", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid URL"])
-			if showAlerts {
-				DispatchQueue.main.async {
-					Toast.error(.localized("Invalid URL"), duration: .sticky)
-				}
+		func finish(_ result: Result<String, Error>) {
+			if showAlerts, case .failure(let error) = result {
+				Toast.error(error.localizedDescription, duration: .sticky)
 			}
-			competion(.failure(error))
-			return
+			completion(result)
 		}
 
-		NBFetchService().fetch<ASRepository>(from: url) { (result: Result<ASRepository, Error>) in
-			switch result {
-			case .success(let data):
-				let id = data.id ?? url.absoluteString
-
-				if !Storage.shared.sourceExists(id) {
-					Storage.shared.addSource(url, repository: data, id: id) { _ in
-						let sourceName = data.name ?? url.absoluteString
-						competion(.success(sourceName))
-					}
-				} else {
-					let error = NSError(domain: "Feather", code: 1, userInfo: [NSLocalizedDescriptionKey: "Repository already added."])
-					if showAlerts {
-						DispatchQueue.main.async {
-							Toast.error(.localized("Repository already added."), duration: .sticky)
-						}
-					}
-					competion(.failure(error))
-				}
-			case .failure(let error):
-				if showAlerts {
-					DispatchQueue.main.async {
-						Toast.error(error.localizedDescription, duration: .sticky)
-					}
-				}
-				competion(.failure(error))
+		do {
+			let input = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+			if allowGitHubRepository, let repository = try? GitHubRepository(input) {
+				try GitHubSources.shared.add(repository)
+				finish(.success(repository.id))
+				return
 			}
+			guard let url = URL(string: input), url.scheme != nil else { throw RepositoryError.invalidURL }
+			let requests = try SourcesViewModel.sourceRequests(url)
+			Task {
+				do {
+					let repository = try await requests.fetch(ASRepository.self).value
+					guard SourcesViewModel.shared.isCurrent(requests.context, for: url) else {
+						throw URLError(.userCancelledAuthentication)
+					}
+					let id = repository.id ?? url.absoluteString
+					guard !Storage.shared.sourceExists(id) else { throw RepositoryError.alreadyAdded }
+					Storage.shared.addSource(url, repository: repository, id: id) { error in
+						if let error { finish(.failure(error)) }
+						else { finish(.success(repository.name ?? url.absoluteString)) }
+					}
+				} catch {
+					finish(.failure(error))
+				}
+			}
+		} catch {
+			finish(.failure(error))
 		}
 	}
 	
@@ -292,39 +332,25 @@ enum FR {
 		}
 	}
 
-	/// Applies premium auth and catalog filtering to the sources that need it.
-	static func fetchRepositories(from urls: [URL]) async -> [(url: URL, data: ASRepository)] {
-		let requests: [(url: URL, request: URL, headers: [String: String])] = await MainActor.run {
-			urls.map { ($0, RyukSignAPI.catalogURL(for: $0), RyukSignAPI.authHeaders(for: $0)) }
-		}
-
-		let service = NBFetchService()
-
-		return await withTaskGroup(of: (URL, ASRepository?).self) { group in
-			for item in requests {
+	@MainActor
+	static func fetchRepositories(from urls: [URL]) async -> [CatalogFetch] {
+		return await withTaskGroup(of: CatalogFetch?.self) { group in
+			for url in urls {
+				guard let requests = try? SourcesViewModel.sourceRequests(url) else { continue }
 				group.addTask {
-					let repository: ASRepository? = await withCheckedContinuation { continuation in
-						service.fetch(from: item.request, headers: item.headers) { (result: Result<ASRepository, Error>) in
-							switch result {
-							case .success(let repository):
-								continuation.resume(returning: repository)
-							case .failure(let error):
-								Logger.misc.error("Failed to fetch \(item.url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
-								continuation.resume(returning: nil)
-							}
-						}
+					do {
+						let repo = try await requests.fetch(ASRepository.self).value
+						return CatalogFetch(url: url, data: repo, context: requests.context)
+					} catch {
+						Logger.misc.error("Failed to fetch catalog from \(url.host ?? "", privacy: .public)")
+						return nil
 					}
-					return (item.url, repository)
 				}
 			}
 
-			var results: [(url: URL, data: ASRepository)] = []
-			for await (url, repository) in group {
-				if let repository {
-					results.append((url: url, data: repository))
-				}
-			}
-			return results
+			var results: [CatalogFetch] = []
+			for await result in group { if let result { results.append(result) } }
+			return results.filter(\.isCurrent)
 		}
 	}
 }

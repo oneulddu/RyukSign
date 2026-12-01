@@ -35,7 +35,8 @@ struct PremiumSettingsView: View {
 		.dismissableKeyboard()
 		.alert(String.localized("Reset Premium?"), isPresented: $_showResetConfirmation) {
 			Button(String.localized("Reset"), role: .destructive) {
-				PremiumManager.shared.reset()
+				do { try PremiumManager.shared.reset() }
+				catch { _errorMessage = error.localizedDescription; return }
 				Toast.success(.localized("Premium activation has been reset"))
 			}
 			Button(String.localized("Cancel"), role: .cancel) { }

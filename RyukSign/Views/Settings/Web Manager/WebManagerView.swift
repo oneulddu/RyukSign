@@ -13,6 +13,8 @@ import CoreImage.CIFilterBuiltins
 // MARK: - View
 struct WebManagerView: View {
 	@ObservedObject private var manager = WebManager.shared
+	@EnvironmentObject private var remote: RemoteControlCoordinator
+	@State private var draftPort = ""
 
 	// MARK: Body
 	var body: some View {
@@ -25,6 +27,7 @@ struct WebManagerView: View {
 			_recentSection
 		}
 		.dismissableKeyboard()
+		.onAppear { draftPort = String(manager.port) }
 		.animation(.smooth, value: manager.isRunning)
 		.animation(.smooth, value: manager.recentUploads)
 	}
@@ -37,7 +40,7 @@ extension WebManagerView {
 		NBSection(.localized("Server")) {
 			Toggle(isOn: Binding(
 				get: { manager.isRunning },
-				set: { _ in manager.toggle() }
+				set: { _ in manager.toggle(reserving: remote.reservedPorts) }
 			)) {
 				Label(.localized("Enable Server"), systemImage: "externaldrive.badge.wifi")
 			}
@@ -110,19 +113,24 @@ extension WebManagerView {
 			HStack {
 				Label(.localized("Port"), systemImage: "number")
 				Spacer()
-				TextField("8080", text: Binding(
-					get: { String(manager.port) },
-					set: { manager.port = Int($0.filter(\.isNumber)) ?? manager.port }
-				))
+				TextField("8080", text: $draftPort)
 				.keyboardType(.numberPad)
 				.multilineTextAlignment(.trailing)
 				.frame(width: 80)
-				.onSubmit { manager.restartIfRunning() }
+				Button("Apply port") {
+					guard let port = UInt16(draftPort), port > 0 else { return }
+					do {
+						try remote.reservedPorts.validate(webManagerPort: Int(port))
+						manager.port = Int(port)
+						manager.lastError = nil
+						manager.restartIfRunning(reserving: remote.reservedPorts)
+					} catch { manager.lastError = error.localizedDescription }
+				}
 			}
 
 			Toggle(isOn: Binding(
 				get: { manager.requireAuth },
-				set: { manager.requireAuth = $0; manager.restartIfRunning() }
+				set: { manager.requireAuth = $0; manager.restartIfRunning(reserving: remote.reservedPorts) }
 			)) {
 				Label(.localized("Require Password"), systemImage: "lock")
 			}
@@ -138,7 +146,7 @@ extension WebManagerView {
 					.textInputAutocapitalization(.never)
 					.autocorrectionDisabled()
 					.multilineTextAlignment(.trailing)
-					.onSubmit { manager.restartIfRunning() }
+					.onSubmit { manager.restartIfRunning(reserving: remote.reservedPorts) }
 				}
 				HStack {
 					Label(.localized("Password"), systemImage: "key")
@@ -148,7 +156,7 @@ extension WebManagerView {
 						set: { manager.password = $0 }
 					))
 					.multilineTextAlignment(.trailing)
-					.onSubmit { manager.restartIfRunning() }
+					.onSubmit { manager.restartIfRunning(reserving: remote.reservedPorts) }
 				}
 
 				if manager.password.isEmpty {

@@ -8,7 +8,6 @@
 import SwiftUI
 import NimbleViews
 import AltSourceKit
-import NimbleJSON
 import OSLog
 import UIKit.UIImpactFeedbackGenerator
 
@@ -16,12 +15,12 @@ import UIKit.UIImpactFeedbackGenerator
 struct SourcesAddView: View {
 	@Environment(\.dismiss) var dismiss
 
-	@State private var _filteredRecommendedSourcesData: [(url: URL, data: ASRepository)] = []
+	@State private var _filteredRecommendedSourcesData: [CatalogFetch] = []
 	func _refreshFilteredRecommendedSourcesData() {
 		let filtered = recommendedSourcesData
-			.filter { (url, data) in
-				let id = data.id ?? url.absoluteString
-				return !Storage.shared.sourceExists(id)
+			.filter { item in
+				let id = item.data.id ?? item.url.absoluteString
+				return item.isCurrent && !Storage.shared.sourceExists(id)
 			}
 			.sorted { lhs, rhs in
 				let lhsName = lhs.data.name ?? ""
@@ -31,7 +30,7 @@ struct SourcesAddView: View {
 		_filteredRecommendedSourcesData = filtered
 	}
 
-	@State var recommendedSourcesData: [(url: URL, data: ASRepository)] = []
+	@State var recommendedSourcesData: [CatalogFetch] = []
 	let recommendedSources: [URL] = [
 		"https://raw.githubusercontent.com/oneulddu/RyukSign/refs/heads/main/app-repo.json",
 		"https://raw.githubusercontent.com/claration/Feather/refs/heads/main/app-repo.json",
@@ -70,6 +69,13 @@ struct SourcesAddView: View {
 	@State private var _isSavingSource = false
 	@State private var _sourceURL = ""
 	@State private var _showRyukErrorAlert = false
+	@ObservedObject private var _gitHub = GitHubSources.shared
+
+	/// Only bare `owner/repo` or a github.com repository page parses, so AltStore source URLs never land here.
+	private var _gitHubCandidate: GitHubRepository? {
+		let text = _sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+		return text.isEmpty ? nil : try? GitHubRepository(text)
+	}
 
 	// MARK: Body
 	var body: some View {
@@ -125,7 +131,8 @@ struct SourcesAddView: View {
 						_restorePremium()
 					}
 					Button("No Thanks", role: .destructive) {
-						RyukSignAPI.clearPremiumIdentity()
+						do { try RyukSignAPI.clearPremiumIdentity() }
+						catch { _premiumErrorMessage = error.localizedDescription; _showPremiumError = true }
 					}
 				} message: {
 					Text("A previous RyukSign premium activation was found on this device. Would you like to restore your premium repositories?")
@@ -135,6 +142,10 @@ struct SourcesAddView: View {
 					_premium.refresh()
 					await _fetchRecommendedRepositories()
 					await _fetchRyukReposList()
+				}
+				.onReceive(NotificationCenter.default.publisher(for: RepositoryProvider.didChange)) { _ in
+					recommendedSourcesData.removeAll { !$0.isCurrent }
+					_refreshFilteredRecommendedSourcesData()
 				}
 		}
 	}
@@ -146,6 +157,7 @@ struct SourcesAddView: View {
 	var formContent: some View {
 		Form {
 			sourceURLSection
+			NavigationLink { GitHubRepositoriesView() } label: { Label("GitHub Repositories", image: "GitHubMark") }
 			importExportSection
 			premiumRyukSignSection
 			ryukReposSection
@@ -161,8 +173,30 @@ struct SourcesAddView: View {
 			TextField(.localized("Enter Source URL"), text: $_sourceURL)
 				.keyboardType(.URL)
 				.textInputAutocapitalization(.never)
+				.autocorrectionDisabled()
+			Button {
+				if let text = UIPasteboard.general.string {
+					_sourceURL = text.trimmingCharacters(in: .whitespacesAndNewlines)
+				}
+			} label: {
+				Label(String.localized("Paste from Clipboard"), systemImage: "doc.on.clipboard")
+			}
+			if let repository = _gitHubCandidate {
+				VStack(alignment: .leading, spacing: 4) {
+					Label(String.localized("GitHub Repository"), image: "GitHubMark")
+						.font(.subheadline.bold())
+					Text(repository.webURL.absoluteString)
+						.font(.caption)
+						.foregroundStyle(.secondary)
+					Text(_gitHub.repositories.contains(repository)
+						? String.localized("This repository is already saved.")
+						: String.localized("Saving adds this repository so you can browse its IPA and TIPA releases."))
+						.font(.caption)
+						.foregroundStyle(.secondary)
+				}
+			}
 		} footer: {
-			Text(.localized("The only supported repositories are AltStore repositories."))
+			Text(.localized("Enter an AltStore source URL, or a GitHub repository (owner/repo or a github.com link) to browse its releases."))
 			Text(verbatim: "[\(String.localized("Learn more about how to setup a repository..."))](https://faq.altstore.io/developers/make-a-source)")
 		}
 	}
@@ -172,23 +206,26 @@ struct SourcesAddView: View {
 		Section {
 			Button(.localized("Import"), systemImage: "square.and.arrow.down") {
 				_isImporting = true
-				_fetchImportedRepositories(UIPasteboard.general.string) { success, count in
+				_fetchImportedRepositories(UIPasteboard.general.string) { result in
 					_isImporting = false
-					if success {
-						Toast.success("Successfully imported \(count) source\(count == 1 ? "" : "s")")
-					} else {
+					switch result {
+					case .success(0):
 						Toast.error("No valid sources found in clipboard", duration: .sticky)
+					case .success(let count):
+						Toast.success("Successfully imported \(count) source\(count == 1 ? "" : "s")")
+					case .failure(let error):
+						Toast.error(error.localizedDescription, duration: .sticky)
 					}
 				}
 			}
 
 			Button(.localized("Export"), systemImage: "doc.on.doc") {
-				let sources = Storage.shared.getSources()
+				let sources = BackupManager.exportableSources()
 				if sources.isEmpty {
 					Toast.error("No sources to export", duration: .sticky)
 				} else {
 					UIPasteboard.general.string = sources.map {
-						$0.sourceURL!.absoluteString
+						$0.url.absoluteString
 					}.joined(separator: "\n")
 					Toast.success("Successfully exported \(sources.count) source\(sources.count == 1 ? "" : "s") to clipboard")
 				}
@@ -377,7 +414,8 @@ struct SourcesAddView: View {
 	var featuredSection: some View {
 		if !_filteredRecommendedSourcesData.isEmpty {
 			NBSection(.localized("Featured")) {
-				ForEach(_filteredRecommendedSourcesData, id: \.url) { (url, source) in
+				ForEach(_filteredRecommendedSourcesData, id: \.url) { item in
+					let url = item.url, source = item.data
 					HStack(spacing: 2) {
 						FRIconCellView(
 							title: source.name ?? .localized("Unknown"),
@@ -385,6 +423,7 @@ struct SourcesAddView: View {
 							iconUrl: source.currentIconURL
 						)
 						Button {
+							guard item.isCurrent else { _refreshFilteredRecommendedSourcesData(); return }
 							Storage.shared.addSource(url, repository: source) { error in
 								_refreshFilteredRecommendedSourcesData()
 								if let error = error {
@@ -417,6 +456,17 @@ struct SourcesAddView: View {
 			) {
 				if _sourceURL.isEmpty {
 					dismiss()
+					return
+				}
+
+				if let repository = _gitHubCandidate {
+					do {
+						try _gitHub.add(repository)
+						Toast.success("Successfully added \(repository.id)")
+						dismiss()
+					} catch {
+						Toast.error(error.localizedDescription, duration: .sticky)
+					}
 					return
 				}
 

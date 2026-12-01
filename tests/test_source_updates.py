@@ -31,6 +31,16 @@ def declaration(source, signature):
     return source[start:end]
 
 
+def github_repository_parser():
+    return '\n'.join([
+        declaration(production('RyukSign/Backend/GitHub/GitHubClient.swift'), 'struct GitHubRepository:'),
+        'enum AuthRedirectPolicy {',
+        declaration(production('NimbleKit/Sources/NimbleJSON/AuthRedirectPolicy.swift'), 'public static func isHTTPS('),
+        '}\nenum RepositoryError: Error { case invalidURL }',
+        declaration(production('RyukSign/Backend/GitHub/RepositoryAuth.swift'), 'enum RepositoryPath'),
+    ])
+
+
 SUPPORT = r'''
 import Foundation
 import Combine
@@ -88,6 +98,7 @@ final class Context: NSObject {
  }
 }
 final class Storage: ObservableObject {
+ func committedAuthorityRows() throws -> PremiumAuthority.Rows { .init(transactionID:nil,witnesses:[]) }
  static let shared = Storage()
  @Published var isReady = false
  let context = Context()
@@ -107,6 +118,7 @@ final class AltSource: NSObject {
 }
 final class SourcesViewModel: ObservableObject {
  static let shared = SourcesViewModel()
+ private var privateCatalogs = Set<AltSource>()
  @Published var sources: [AltSource: ASRepository] = [:]
  @MainActor func admit(_ decoded: [AltSource: ASRepository]) {
   sources = Dictionary(uniqueKeysWithValues: decoded.map {
@@ -118,17 +130,24 @@ final class SourcesViewModel: ObservableObject {
 final class SkippedUpdatesManager {
  static let shared = SkippedUpdatesManager()
  var bundleIDs: Set<String> = []
+ func reloadPreferences() { bundleIDs = Set(UserDefaults.standard.stringArray(forKey:"Feather.skippedUpdateBundleIDs") ?? []) }
 }
-enum AutoSignManager { enum Action: String, CaseIterable { case keep, sign, install } }
+enum AutoSignManager { enum Action: String, CaseIterable { case keep, sign, install; static let current = Self.keep } }
 final class Download {
+ let id: String, url: URL, expectation: ImportExpectation?
+ init(id: String, url: URL, appName: String?, appDescription: String?, expectation: ImportExpectation?) {
+  self.id = id; self.url = url; self.expectation = expectation
+ }
  var origin: AppOrigin?
  var action: AutoSignManager.Action?
 }
+struct PublicAcquisition: Equatable {}
+enum PublicCatalog { static func acquisition(_ app: ASRepository.App, url: URL, version: String?) -> PublicAcquisition? { nil } }
 final class DownloadManager {
  static let shared = DownloadManager()
  var lastURL: URL?
- func startDownload(from url: URL, id: String, appName: String?, appDescription: String?) -> Download {
-  lastURL = url; return Download()
+ func startDownload(_ download: Download, privateSource:Bool, acquisition:PublicAcquisition?, matches:(Download)->Bool) -> Download {
+  lastURL = download.url; return download
  }
 }
 '''
@@ -150,8 +169,10 @@ CHECKS = r'''
    action()
   }
  }
- static func repo(_ version: String, _ name: String, _ url: String, id: String = "source.app") throws -> ASRepository {
-  let json = ["name": name, "apps": [["bundleIdentifier": id, "name": name, "version": version, "downloadURL": url, "iconURL": "https://example.invalid/icon.png", "sourceIdentifier": "untrusted-json"]]] as [String: Any]
+ static func repo(_ version: String, _ name: String, _ url: String, id: String = "source.app", sha256: String? = nil) throws -> ASRepository {
+  var app = ["bundleIdentifier": id, "name": name, "version": version, "downloadURL": url, "iconURL": "https://example.invalid/icon.png", "sourceIdentifier": "untrusted-json"]
+  app["sha256"] = sha256
+  let json = ["name": name, "apps": [app]] as [String: Any]
   return try JSONDecoder().decode(ASRepository.self, from: JSONSerialization.data(withJSONObject: json))
  }
  @MainActor static func run() async throws {
@@ -165,12 +186,18 @@ CHECKS = r'''
   storage.context.signed = [Signed("signed", "local.app", "0.5")]
   storage.context.imported = [Imported("imported", "local.app", "99.0"), Imported("incomplete", nil, nil)]
   let a = AltSource("A"), b = AltSource("B")
-  let repoA = try repo("2.0", "App A", "https://example.invalid/a.ipa")
+  let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let repoA = try repo("2.0", "App A", "https://example.invalid/a.ipa", sha256:digest)
   let repoB = try repo("3.0", "App B", "https://example.invalid/b.ipa")
   let mirror = AltSource("Mirror")
-  let mirrorRepo = try repo("2.0", "App A", "https://example.invalid/a.ipa")
+  var mirrorRepo = try repo("1.0", "App A", "https://example.invalid/v1.ipa", sha256:digest)
+  let v1 = try JSONDecoder().decode(ASRepository.App.Version.self, from:
+   Data(#"{"version":"1.0","downloadURL":"https://example.invalid/v1.ipa","sha256":""}"#.utf8))
   let historical = try JSONDecoder().decode(ASRepository.App.Version.self, from:
-   Data(#"{"version":"0.9","downloadURL":"https://example.invalid/archive.ipa"}"#.utf8))
+   Data(#"{"version":"0.9","downloadURL":"https://example.invalid/archive.ipa","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#.utf8))
+  let latest = try JSONDecoder().decode(ASRepository.App.Version.self, from:
+   Data(#"{"version":"2.0","downloadURL":"https://example.invalid/a.ipa","size":"18446744073709551615"}"#.utf8))
+  mirrorRepo.apps[0].versions = [latest,v1,historical]
   let model = SourcesViewModel.shared
   let checker = AppUpdateChecker.shared
   check(repoA.apps[0].sourceIdentifier == nil && checker.origin(for: repoA.apps[0]) == nil,
@@ -181,9 +208,25 @@ CHECKS = r'''
    selected = model.sources[a]!.apps[0]
    check(selected.uuid == repoA.apps[0].uuid, "source attribution preserves listing UUID")
    let immediate = DownloadManager.shared.startDownload(for: selected)
+   check(immediate?.expectation?.sha256 == digest, "Repository app digest did not reach staged-byte verification")
    check(immediate?.origin == AppOrigin(source: "A", appID: "source.app", name: "App A", version: "2.0"),
          "download origin is available immediately before recomputation")
-   let mirrored = DownloadManager.shared.startDownload(for: model.sources[mirror]!.apps[0], version: historical, then: .install)
+   let listing = model.sources[mirror]!.apps[0]
+   let v2Download = DownloadManager.shared.startDownload(for: listing)
+   check(v2Download?.url == latest.downloadURL && v2Download?.expectation?.sha256 == nil, "v2 inherited v1's app digest")
+   let v1Download = DownloadManager.shared.startDownload(for: listing, version: v1)
+   check(v1Download?.expectation?.sha256 == digest, "Historical v1 lost its matching app digest")
+   let mirrored = DownloadManager.shared.startDownload(for: listing, version: historical, then: .install)
+   let ipa = Fixture.root.appendingPathComponent("tampered.ipa")
+   try! Data("abc".utf8).write(to: ipa)
+   do {
+    try ImportVerification.verifyBytes(ipa, expected:mirrored?.expectation?.sha256)
+    check(false, "Historical version digest was not enforced")
+   } catch let notice as VerificationNotice {
+    check(notice.actual == digest && notice.expected.hasPrefix("e3b0c442"), "Wrong historical digest")
+   } catch { check(false, "Unexpected read error") }
+   let metadata = MetadataFixture(update:.init(best:.init(app:model.sources[mirror]!.apps[0]))).metadata
+   check(metadata == ByteCountFormatter.string(fromByteCount:Int64.max, countStyle:.file), "Huge version size was not displayable")
    check(mirrored?.action == .install, "source download carries the selected post-import action")
    check(mirrored?.origin == AppOrigin(source: "Mirror", appID: "source.app", name: "App A", version: "0.9")
          && DownloadManager.shared.lastURL?.lastPathComponent == "archive.ipa",
@@ -191,13 +234,24 @@ CHECKS = r'''
   }
   check(origins.all.count == 3, "unavailable database retains all origins")
   storage.context.unreadable = true
-  await readAttempt { storage.isReady = true }
+  storage.isReady = true
+  let manual = ManualCheck()
+  await manual.run()
+  check(Toast.errorCount == 1 && !manual._isCheckingUpdates, "Failed library fetch left manual check pending or reported success")
   check(origins.all.count == 3, "partial fetch failure retains all origins")
   storage.context.unreadable = false
   let updates = await next { model.admit([a: repoA, b: repoB]) }
   check(origins.all["incomplete"] == origin && origins.all["orphan"] == nil,
         "prune retains persisted rows excluded from update eligibility")
   check(updates.count == 1, "same app groups signed and imported copies")
+  SelfUpdateManager.shared.lastCheckFailed = true
+  await manual.run()
+  check(Toast.errorCount == 2 && !checker.lastCheckFailed, "Manual check ignored failed self-update feed")
+  SelfUpdateManager.shared.lastCheckFailed = false
+  AltSource.unreadable = true
+  await manual.run()
+  check(Toast.errorCount == 3 && !checker.lastCheckFailed, "Manual check reported success when the saved sources could not be fetched")
+  AltSource.unreadable = false
   let update = updates[0]
   check(update.id == "local.app" && update.installedVersion == "1.0", "origin ID and version override tweaked metadata")
   check(Set(update.libraryUUIDs) == ["signed", "imported"], "group maps every library copy")
@@ -214,6 +268,7 @@ CHECKS = r'''
   check(noPinnedUpdate.isEmpty, "up-to-date pinned source suppresses other sources")
   let fallback = await next { model.admit([b: repoB]) }
   check(fallback.count == 1 && !fallback[0].isPinned, "missing pinned source falls back")
+  check(DownloadManager.shared.startDownload(for:selected) == nil, "retained detail cannot download after source eviction")
   let ignored = await next {
    SkippedUpdatesManager.shared.bundleIDs = ["source.app"]
    NotificationCenter.default.post(name: .skippedUpdatesChanged, object: nil)
@@ -226,8 +281,18 @@ CHECKS = r'''
   check(retained?.origin == AppOrigin(source: "A", appID: "source.app", name: "App A", version: "2.0"),
         "old open route keeps original source and version after successful refresh")
   let retainedHistorical = DownloadManager.shared.startDownload(for: selected, version: historical)
-  check(retainedHistorical?.origin == AppOrigin(source: "A", appID: "source.app", name: "App A", version: "0.9"),
-        "old route preserves explicit selected version after refresh")
+  check(retainedHistorical == nil, "historical asset absent from the refreshed catalog is refused")
+  check(checker.isCurrent(update.candidates.first { $0.sourceID == "A" }!), "update tap survives UUID churn for a live app and URL")
+  model.admit([a: try! repo("4.0","App A","https://example.invalid/different.ipa")])
+  check(DownloadManager.shared.startDownload(for:selected) == nil, "stable app ID does not authorize a removed asset URL")
+  var noID = replacement
+  noID.apps[0].id = nil
+  model.admit([a:noID])
+  let noIDApp = model.sources[a]!.apps[0]
+  check(DownloadManager.shared.startDownload(for:noIDApp) != nil, "id-less listing works in its own snapshot")
+  noID.apps[0].uuid = UUID()
+  model.admit([a:noID])
+  check(DownloadManager.shared.startDownload(for:noIDApp) == nil, "id-less listing cannot match a different UUID")
   let unidentified = AltSource(nil)
   model.admit([unidentified: repoA])
   check(checker.origin(for: model.sources[unidentified]!.apps[0]) == nil,
@@ -258,6 +323,13 @@ CHECKS = r'''
 '''
 
 
+def network_sources():
+    return [production("NimbleKit/Sources/NimbleJSON/AuthRedirectPolicy.swift"),
+            production("RyukSign/Backend/GitHub/SourceURLPolicy.swift"),
+            production("RyukSign/Backend/GitHub/PremiumOrigin.swift"),
+            production("RyukSign/Backend/GitHub/RepositoryAuth.swift", ("NimbleJSON",))]
+
+
 def test_source_updates():
     checker = production("RyukSign/Backend/Observable/AppUpdateChecker.swift", ("AltSourceKit", "CoreData"))
     origins = production("RyukSign/Backend/Storage/AppOrigins.swift").replace(
@@ -266,9 +338,48 @@ def test_source_updates():
     manager = production("RyukSign/Backend/Observable/DownloadManager.swift")
     source_download = manager[manager.index("// MARK: - Source Apps"):]
     model = production("RyukSign/Views/Sources/SourcesViewModel.swift")
-    attribution = declaration(model, "\tprivate func repository(")
-    stubs = STUBS.replace("// PRODUCTION_SOURCE_ATTRIBUTION", "@MainActor\n" + attribution)
-    program = "\n".join([SUPPORT, repository(), stubs, origins, favorites, checker, source_download, CHECKS])
+    attribution = "\n".join([declaration(model,"static func listing("),declaration(model,"@MainActor func hasLiveListing("),
+                             declaration(model,"@MainActor func requiresFreshDownload("),"@MainActor\n" + declaration(model,"\tprivate func repository(")])
+    stubs = STUBS.replace("// PRODUCTION_SOURCE_ATTRIBUTION", attribution)
+    library = production("RyukSign/Views/Library/LibraryView.swift")
+    manual = '''
+extension AltSource {
+ static var unreadable = false
+ static func fetchRequest() -> AltSource.Type { Self.self }
+}
+extension Context {
+ func fetch(_ request: AltSource.Type) throws -> [AltSource] {
+  if AltSource.unreadable { throw NSError(domain: "UnreadableSources", code: 1) }
+  return Array(SourcesViewModel.shared.sources.keys)
+ }
+}
+extension SourcesViewModel {
+ var failedSources: Set<AltSource> { [] }
+ func fetchSources(_ selected: [AltSource], refresh: Bool) async { let current = sources; sources = current }
+}
+final class SelfUpdateManager {
+ static let shared = SelfUpdateManager(); var lastCheckFailed = false; var available: String?; func check() async {}
+}
+enum Toast {
+ static var errorCount = 0; static func error(_ message: String) { errorCount += 1 }
+ static func success(_ message: String) {}; static func info(_ message: String, systemImage: String) {}
+}
+extension String { static func localized(_ key: String, arguments: CVarArg...) -> String { key } }
+@MainActor final class ManualCheck {
+ let _updateChecker = AppUpdateChecker.shared, _selfUpdater = SelfUpdateManager.shared
+ var _isCheckingUpdates = false
+ func run() async { await _checkForUpdates() }
+''' + declaration(library, 'private func _checkForUpdates()') + '\n}\n' + declaration(library, 'private final class UpdatePassObserver')
+    metadata = '''
+struct MetadataFixture {
+ struct Update { struct Candidate { let app: ASRepository.App }; let best: Candidate }
+ let update: Update
+ var metadata: String? { _metadata }
+''' + declaration(production("RyukSign/Views/Library/LibraryCellView.swift"), "private var _metadata:") + '\n}'
+    program = "\n".join([SUPPORT, repository(), production("RyukSign/Utilities/ImportVerification.swift"), stubs, origins, favorites, checker, source_download, manual, metadata,
+                         *network_sources(), production("NimbleKit/Sources/NimbleJSON/NBFetchService.swift"),
+                         production("RyukSign/Backend/GitHub/GitHubSources.swift"),
+                         production("RyukSign/Backend/GitHub/GitHubClient.swift", ("NimbleJSON",)), CHECKS])
     program = program.replace("UserDefaults.standard", "Fixture.defaults")
     with tempfile.TemporaryDirectory(prefix="ryuksign-source-updates-") as directory:
         work = Path(directory)

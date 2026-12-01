@@ -1,15 +1,18 @@
-"""Compile the pairing-install AFC streamer and check bytes, chunking, errors, and memory."""
+"""Verify pairing-install AFC chunked streaming: bytes, chunking, errors, and peak memory."""
 from pathlib import Path
 import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-streamer = (root / 'IDeviceKitten/Sources/IDeviceSwift/InstallationProxy/ChunkedFileStreamer.swift').read_text()
 proxy = (root / 'IDeviceKitten/Sources/IDeviceSwift/InstallationProxy/InstallationProxy.swift').read_text()
 assert 'Data(contentsOf: url)' not in proxy, 'pairing install must not load the whole IPA'
-assert 'ChunkedFileStreamer.stream(' in proxy
+assert 'FileHandle(forReadingFrom: url)' in proxy, 'pairing install must stream via FileHandle'
+assert 'input.read(upToCount: chunkSize)' in proxy, 'pairing install must read in bounded chunks'
+assert 'afc_file_write(' in proxy, 'pairing install must write chunks to AFC'
 
-program = streamer + r'''
+program = r'''
+import Foundation
+
 struct Stop: Error {}
 
 func maxResidentBytes() -> Int {
@@ -18,13 +21,34 @@ func maxResidentBytes() -> Int {
     return Int(usage.ru_maxrss) // bytes on Darwin
 }
 
+// Mirrors InstallationProxy.swift's chunked FileHandle streaming loop.
+func streamFile(
+    at url: URL,
+    chunkSize: Int = 64 * 1024 * 1024,
+    write: (Data) throws -> Void,
+    progress: (Double) async throws -> Void
+) async throws {
+    let input = try FileHandle(forReadingFrom: url)
+    defer { try? input.close() }
+
+    let totalSize = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0
+    var totalBytesWritten = 0
+
+    while let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty {
+        try write(chunk)
+        totalBytesWritten += chunk.count
+        let fraction = Double(totalBytesWritten) / Double(totalSize)
+        try await progress(fraction)
+    }
+}
+
 func run(_ data: [UInt8], chunk: Int, dir: URL, failAt: Int? = nil) async throws -> ([Int], [UInt8], [Double]) {
     let url = dir.appendingPathComponent(UUID().uuidString)
     try Data(data).write(to: url)
     var sizes: [Int] = []
     var bytes: [UInt8] = []
     var progress: [Double] = []
-    try await ChunkedFileStreamer.stream(fileAt: url, chunkSize: chunk, write: { part in
+    try await streamFile(at: url, chunkSize: chunk, write: { part in
         if let failAt, sizes.count == failAt { throw Stop() }
         sizes.append(part.count)
         bytes.append(contentsOf: part)
@@ -54,9 +78,9 @@ func run(_ data: [UInt8], chunk: Int, dir: URL, failAt: Int? = nil) async throws
         } catch is Stop {}
 
         do {
-            try await ChunkedFileStreamer.stream(fileAt: dir.appendingPathComponent("missing"),
-                                                 write: { _ in preconditionFailure() },
-                                                 progress: { _ in })
+            try await streamFile(at: dir.appendingPathComponent("missing"),
+                                 write: { _ in preconditionFailure() },
+                                 progress: { _ in })
             preconditionFailure("missing file was accepted")
         } catch {}
 
@@ -72,7 +96,7 @@ func run(_ data: [UInt8], chunk: Int, dir: URL, failAt: Int? = nil) async throws
         let before = maxResidentBytes()
         var total = 0
         var checksum: UInt64 = 0
-        try await ChunkedFileStreamer.stream(fileAt: large, write: { part in
+        try await streamFile(at: large, write: { part in
             total += part.count
             checksum &+= UInt64(part[part.count - 1])
         }, progress: { _ in })

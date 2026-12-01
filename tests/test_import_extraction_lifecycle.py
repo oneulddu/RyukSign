@@ -50,6 +50,8 @@ extension Logger {
  static let misc = Logger(subsystem: "ImportLifecycleTest", category: "test")
 }
 final class Download: @unchecked Sendable {
+ let expectation: ImportExpectation? = nil
+ let isCancelled = false
  var updates: [Double] = []
  var unpackageProgress = 0.0 {
   didSet {
@@ -59,8 +61,10 @@ final class Download: @unchecked Sendable {
   }
  }
 }
+enum ArchiveImportPolicy { case userImport }
 enum ArchiveExtraction {
  static func unzip(_ source: URL, to destination: URL, bufferSize: Int, useZlib: Bool,
+                   policy: ArchiveImportPolicy, availableCapacity: () -> Int64?, checkpoint: () throws -> Void,
                    progress: ((Double) -> Void)?) throws {
   checkExtractionQueue()
   precondition(!Thread.isMainThread)
@@ -84,7 +88,11 @@ enum ArchiveExtraction {
   try Data("completed".utf8).write(to: payload.appendingPathComponent("finished"))
  }
 }
+extension FileManager {
+ func availableImportantCapacity(at url: URL) -> Int64? { Int64.max }
+}
 final class Handler: @unchecked Sendable {
+ let policy = ArchiveImportPolicy.userImport
  let _ipa: URL
  let _uniqueWorkDir: URL
  static let extractionBufferSize = 256 * 1024
@@ -204,7 +212,7 @@ def test_import_extraction_lifecycle():
                         "-o", str(work / "queue.o")], check=True, env=env, timeout=30)
         subprocess.run(["swiftc", "-swift-version", "5", "-parse-as-library",
                         "-module-cache-path", str(work / "module-cache"),
-                        str(work / "check.swift"), str(work / "queue.o"),
+                        str(ROOT / "RyukSign/Utilities/ImportVerification.swift"), str(work / "check.swift"), str(work / "queue.o"),
                         "-o", str(work / "check")], check=True, env=env, timeout=90)
         subprocess.run([str(work / "check"), str(work / "data")],
                        check=True, env=env, timeout=15)

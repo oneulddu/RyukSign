@@ -49,6 +49,7 @@ enum MachOEntitlements {
 struct App { var identifier: String? = "example.app" }
 ''' + options + r'''
 final class Preparation {
+    func _logStep(_ step: String) {}
     var _options = Options.defaultOptions
     var _app = App()
     var appCertificate: CertificatePair?

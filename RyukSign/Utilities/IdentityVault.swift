@@ -8,169 +8,111 @@
 import Foundation
 import Security
 
-/// Keychain survives reinstalls but gets wiped by dev tooling and restores, so every
-/// value is mirrored to disk and defaults, and a missing tier heals on the next read.
 enum IdentityVault {
-	enum Key: String {
-		case deviceUUID
+	enum Hint: String {
 		case premiumActive
 		case premiumURLs
-
-		var service: String {
-			switch self {
-			case .deviceUUID: return "com.ryuksign.deviceuuid"
-			case .premiumActive, .premiumURLs: return "com.ryuksign.premium"
-			}
-		}
-
-		var account: String {
-			switch self {
-			case .deviceUUID: return "deviceUUID"
-			case .premiumActive: return "isPremium"
-			case .premiumURLs: return "premiumURLs"
-			}
-		}
-
-		var defaultsKey: String { "RyukSign.vault.\(rawValue)" }
 	}
+	private static let lock = NSLock()
+	private static let identity = "deviceUUID"
+	private static var pending: (value: String, recovered: Bool)?
 
-	private static let _lock = NSLock()
-	private static var _cache: [Key: String] = [:]
-
-	static func read(_ key: Key) -> String? {
-		_lock.lock()
-		defer { _lock.unlock() }
-
-		if let cached = _cache[key] { return cached }
-
-		let tiers = [_keychainValue(key), _fileValue(key), _defaultsValue(key)]
-		guard let value = tiers.compactMap({ $0 }).first else { return nil }
-
-		if tiers.contains(where: { $0 != value }) {
-			_writeAllTiers(key, value)
+	static var deviceUUID: String? {
+		lock.withLock {
+			do {
+				if let existing = try lookup(identity) {
+					return confirm(existing)
+				}
+				let contents = try fileContents()
+				let recovery = contents[identity] ?? defaults(identity)
+				let candidate: String
+				if let recovery {
+					guard usable(recovery) else { return nil }
+					candidate = recovery
+				} else {
+					candidate = pending.flatMap { $0.recovered ? nil : $0.value } ?? UUID().uuidString
+				}
+				try CredentialEpoch.advance()
+				pending = (candidate, recovery != nil)
+				let status = add(identity, candidate)
+				if status == errSecSuccess { return confirm(candidate) }
+				if status == errSecDuplicateItem, let winner = try lookup(identity) {
+					return confirm(winner)
+				}
+				return nil
+			} catch { return nil }
 		}
-
-		_cache[key] = value
+	}
+	private static func confirm(_ value: String) -> String? {
+		let contents = try? fileContents()
+		if let stored = contents?[identity], usable(stored), stored != value { return nil }
+		pending = nil
+		if let contents, contents[identity] != value { try? mirror(identity, value, contents) }
+		UserDefaults.standard.set(value, forKey: defaultsKey(identity))
 		return value
 	}
-
-	static func write(_ key: Key, _ value: String) {
-		_lock.lock()
-		defer { _lock.unlock() }
-
-		_cache[key] = value
-		_writeAllTiers(key, value)
-	}
-
-	static func delete(_ key: Key) {
-		_lock.lock()
-		defer { _lock.unlock() }
-
-		_cache[key] = nil
-		_deleteKeychainValue(key)
-		_writeFile(key, nil)
-		UserDefaults.standard.removeObject(forKey: key.defaultsKey)
-	}
-
-	private static func _writeAllTiers(_ key: Key, _ value: String) {
-		_writeKeychainValue(key, value)
-		_writeFile(key, value)
-		UserDefaults.standard.set(value, forKey: key.defaultsKey)
-	}
-
-	// MARK: - Keychain Tier
-
-	private static func _keychainValue(_ key: Key) -> String? {
-		let query: [String: Any] = [
-			kSecClass as String: kSecClassGenericPassword,
-			kSecAttrService as String: key.service,
-			kSecAttrAccount as String: key.account,
-			kSecReturnData as String: true,
-			kSecMatchLimit as String: kSecMatchLimitOne
-		]
-
-		var result: AnyObject?
-		guard
-			SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-			let data = result as? Data
-		else {
-			return nil
+	static func read(_ hint: Hint) -> String? {
+		lock.withLock {
+			let key = hint.rawValue
+			return (try? lookup(key)) ?? (try? fileContents()[key]) ?? defaults(key)
 		}
-
-		return String(data: data, encoding: .utf8)
 	}
-
-	private static func _writeKeychainValue(_ key: Key, _ value: String) {
-		guard let data = value.data(using: .utf8) else { return }
-
-		_deleteKeychainValue(key)
-
-		let query: [String: Any] = [
-			kSecClass as String: kSecClassGenericPassword,
-			kSecAttrService as String: key.service,
-			kSecAttrAccount as String: key.account,
-			kSecValueData as String: data,
-			kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
-		]
-
-		SecItemAdd(query as CFDictionary, nil)
-	}
-
-	private static func _deleteKeychainValue(_ key: Key) {
-		let query: [String: Any] = [
-			kSecClass as String: kSecClassGenericPassword,
-			kSecAttrService as String: key.service,
-			kSecAttrAccount as String: key.account
-		]
-
-		SecItemDelete(query as CFDictionary)
-	}
-
-	// MARK: - File Tier
-
-	private static var _fileURL: URL? {
-		guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-			return nil
+	static func write(_ hint: Hint, _ value: String) {
+		lock.withLock {
+			let key = hint.rawValue
+			if SecItemUpdate(query(key) as CFDictionary, [kSecValueData:Data(value.utf8)] as CFDictionary) == errSecItemNotFound {
+				_ = add(key, value)
+			}
+			if let contents = try? fileContents() { try? mirror(key, value, contents) }
+			UserDefaults.standard.set(value, forKey: defaultsKey(key))
 		}
-
-		let directory = support.appendingPathComponent("RyukSign", isDirectory: true)
-
-		if !FileManager.default.fileExists(atPath: directory.path) {
-			try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+	}
+	@discardableResult static func delete(_ hint: Hint) -> Bool {
+		lock.withLock {
+			let key = hint.rawValue
+			let status = SecItemDelete(query(key) as CFDictionary)
+			UserDefaults.standard.removeObject(forKey: defaultsKey(key))
+			do {
+				let contents = try fileContents()
+				if contents[key] != nil { try mirror(key, nil, contents) }
+				return status == errSecSuccess || status == errSecItemNotFound
+			} catch { return false }
 		}
-
-		return directory.appendingPathComponent("identity.json")
 	}
-
-	private static func _fileContents() -> [String: String] {
-		guard
-			let url = _fileURL,
-			let data = try? Data(contentsOf: url),
-			let contents = try? JSONDecoder().decode([String: String].self, from: data)
-		else {
-			return [:]
-		}
-
-		return contents
+	private static func query(_ key: String) -> [String:Any] {
+		[kSecClass as String:kSecClassGenericPassword,
+		 kSecAttrService as String:key == identity ? "com.ryuksign.deviceuuid" : "com.ryuksign.premium",
+		 kSecAttrAccount as String:key == Hint.premiumActive.rawValue ? "isPremium" : key]
 	}
-
-	private static func _fileValue(_ key: Key) -> String? {
-		_fileContents()[key.rawValue]
+	private static func lookup(_ key: String) throws -> String? {
+		var fields = query(key)
+		fields[kSecReturnData as String] = true
+		fields[kSecMatchLimit as String] = kSecMatchLimitOne
+		var result: CFTypeRef?
+		let status = SecItemCopyMatching(fields as CFDictionary, &result)
+		if status == errSecItemNotFound { return nil }
+		guard status == errSecSuccess, let bytes = result as? Data, let value = String(data:bytes,encoding:.utf8),
+			  usable(value) else { throw CocoaError(.fileReadUnknown) }
+		return value
 	}
-
-	private static func _writeFile(_ key: Key, _ value: String?) {
-		guard let url = _fileURL else { return }
-
-		var contents = _fileContents()
-		contents[key.rawValue] = value
-
-		guard let data = try? JSONEncoder().encode(contents) else { return }
-		try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+	private static func add(_ key: String, _ value: String) -> OSStatus {
+		var fields = query(key)
+		fields[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+		fields[kSecValueData as String] = Data(value.utf8)
+		return SecItemAdd(fields as CFDictionary, nil)
 	}
-
-	// MARK: - UserDefaults Tier
-
-	private static func _defaultsValue(_ key: Key) -> String? {
-		UserDefaults.standard.string(forKey: key.defaultsKey)
+	private static var file: URL { URL.applicationSupportDirectory.appendingPathComponent("RyukSign/identity.json") }
+	private static func fileContents() throws -> [String:String] {
+		do { return try JSONDecoder().decode([String:String].self, from: Data(contentsOf:file)) }
+		catch let e as CocoaError where e.code == .fileReadNoSuchFile { return [:] }
 	}
+	private static func mirror(_ key: String, _ value: String?, _ contents: [String:String]) throws {
+		var next = contents
+		next[key] = value
+		try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+		try JSONEncoder().encode(next).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+	}
+	private static func defaultsKey(_ key: String) -> String { "RyukSign.vault." + key }
+	private static func usable(_ value: String) -> Bool { !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+	private static func defaults(_ key: String) -> String? { UserDefaults.standard.string(forKey: defaultsKey(key)) }
 }

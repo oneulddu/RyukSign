@@ -11,7 +11,7 @@ class AR: NSObject {
 	private var _data: Data
 	
 	init(with url: URL) throws {
-		self._data = try Data(contentsOf: url)
+		self._data = try Data(contentsOf: url, options: .mappedIfSafe)
 		super.init()
 	}
 	

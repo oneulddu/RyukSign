@@ -11,12 +11,10 @@ import Combine
 final class SourceFavorites: ObservableObject {
 	static let shared = SourceFavorites()
 
-	private static let _key = "RyukSign.favoriteSources"
-
 	@Published private(set) var identifiers: Set<String>
 
 	private init() {
-		identifiers = Set(UserDefaults.standard.stringArray(forKey: Self._key) ?? [])
+		identifiers = Set(UserDefaults.standard.stringArray(forKey: SourcePreferenceKey.favorites.rawValue) ?? [])
 	}
 
 	func contains(_ source: AltSource) -> Bool {
@@ -26,6 +24,6 @@ final class SourceFavorites: ObservableObject {
 	func toggle(_ source: AltSource) {
 		guard let id = source.identifier else { return }
 		if !identifiers.insert(id).inserted { identifiers.remove(id) }
-		UserDefaults.standard.set(Array(identifiers), forKey: Self._key)
+		UserDefaults.standard.set(Array(identifiers), forKey: SourcePreferenceKey.favorites.rawValue)
 	}
 }

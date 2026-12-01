@@ -5,15 +5,10 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 utilities = root / 'RyukSign/Utilities'
-archive = (utilities / 'Handlers/ArchiveExtraction.swift').read_text()
-validation = archive[archive.index('\tstatic func validatePath'):archive.index('\n\tstatic func destination')]
 signing = (utilities / 'Handlers/SigningHandler.swift').read_text()
 start = signing.index('\t\tguard\n\t\t\tlet infoDictionary')
 metadata = signing[start:signing.index('\n\t\tSigningLog.shared.info', start)]
 program = '''import Foundation
-enum ArchiveExtraction {
-''' + validation + '''
-}
 enum SigningFileHandlerError: Error { case infoPlistNotFound }
 func readMetadata(_ movedAppPath: URL) throws -> NSMutableDictionary {
 ''' + metadata + '''
@@ -95,7 +90,13 @@ with tempfile.TemporaryDirectory(prefix='ryuksign-malformed-check-') as director
     source = work / 'Check.swift'
     source.write_text(program)
     binary = work / 'check'
-    subprocess.run(['swiftc', '-parse-as-library', str(utilities / 'ARDecompression/AR.swift'),
+    zip_sources = root / 'ZIPFoundation/Sources/ZIPFoundation'
+    subprocess.run(['swiftc', '-emit-library', '-emit-module', '-module-name', 'ZIPFoundation',
+                    *map(str, sorted(zip_sources.glob('*.swift'))), '-o', str(work / 'libZIPFoundation.dylib'),
+                    '-emit-module-path', str(work / 'ZIPFoundation.swiftmodule')], check=True)
+    subprocess.run(['swiftc', '-parse-as-library', '-I', directory, '-L', directory, '-lZIPFoundation',
+                    '-Xlinker', '-rpath', '-Xlinker', directory, str(utilities / 'Handlers/ArchiveExtraction.swift'),
+                    str(utilities / 'ARDecompression/AR.swift'),
                     str(utilities / 'ARDecompression/Models/ARFileModel.swift'),
                     str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary), directory], check=True)

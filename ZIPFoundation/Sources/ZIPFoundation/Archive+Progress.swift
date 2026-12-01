@@ -17,7 +17,8 @@ extension Archive {
     /// - Parameter entry: The entry that will be removed.
     /// - Returns: The number of the work units.
     public func totalUnitCountForRemoving(_ entry: Entry) -> Int64 {
-        return Int64(self.offsetToStartOfCentralDirectory - entry.localSize)
+        guard entry.archiveID == archiveID, entry.localSize <= offsetToStartOfCentralDirectory else { return -1 }
+        return Int64(offsetToStartOfCentralDirectory - entry.localSize)
     }
 
     func makeProgressForRemoving(_ entry: Entry) -> Progress {

@@ -37,6 +37,13 @@ struct SigningOptionsView: View {
 				isOn: $options.keychainIsolation,
 				temporaryValue: temporaryOptions?.keychainIsolation
 			)
+
+			_toggle(
+				.localized("Merge Entitlements"),
+				systemImage: "doc.text.magnifyingglass",
+				isOn: $options.mergeEntitlements,
+				temporaryValue: temporaryOptions?.mergeEntitlements
+			)
 		} footer: {
 			Text(.localized("Replaces wildcard keychain groups with the app's bundle identifier, preventing sideloaded apps from accessing each other's keychain entries."))
 		}
@@ -169,6 +176,13 @@ struct SigningOptionsView: View {
 				systemImage: "doc.badge.gearshape",
 				isOn: $options.removeProvisioning,
 				temporaryValue: temporaryOptions?.removeProvisioning
+			)
+
+			_toggle(
+				.localized("Remove Apple Watch App"),
+				systemImage: "applewatch.slash",
+				isOn: $options.removeWatchApp,
+				temporaryValue: temporaryOptions?.removeWatchApp
 			)
 		} footer: {
 			Text(.localized("Removing the provisioning file will exclude the mobileprovision file from being embedded inside of the application when signing, to help prevent any detection."))

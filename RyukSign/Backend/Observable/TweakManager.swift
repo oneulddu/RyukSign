@@ -38,13 +38,24 @@ final class TweakManager: ObservableObject {
 		self.tweaks = TweakManager.decodeLenientArray(ManagedTweak.self, from: data)
 	}
 
+	private func persist<T: Encodable>(_ value: T, to url: URL) throws {
+		try _fm.createDirectory(at: _fm.tweaksLibrary, withIntermediateDirectories: true)
+		let encoder = JSONEncoder()
+		encoder.outputFormatting = [.prettyPrinted]
+		try encoder.encode(value).write(to: url, options: .atomic)
+	}
+
+	private func persistTweaks(_ tweaks: [ManagedTweak]) throws {
+		try persist(tweaks, to: _manifestURL)
+	}
+
+	private func persistFolders(_ folders: [TweakFolder]) throws {
+		try persist(folders, to: _foldersURL)
+	}
+
 	private func _save() {
 		do {
-			try _fm.createDirectoryIfNeeded(at: _fm.tweaksLibrary)
-			let encoder = JSONEncoder()
-			encoder.outputFormatting = [.prettyPrinted]
-			let data = try encoder.encode(tweaks)
-			try data.write(to: _manifestURL, options: .atomic)
+			try persistTweaks(tweaks)
 		} catch {
 			Logger.misc.error("TweakManager save failed: \(error.localizedDescription)")
 		}
@@ -58,11 +69,7 @@ final class TweakManager: ObservableObject {
 
 	private func _saveFolders() {
 		do {
-			try _fm.createDirectoryIfNeeded(at: _fm.tweaksLibrary)
-			let encoder = JSONEncoder()
-			encoder.outputFormatting = [.prettyPrinted]
-			let data = try encoder.encode(folders)
-			try data.write(to: _foldersURL, options: .atomic)
+			try persistFolders(folders)
 		} catch {
 			Logger.misc.error("TweakManager folders save failed: \(error.localizedDescription)")
 		}
@@ -266,35 +273,93 @@ final class TweakManager: ObservableObject {
 
 	/// Adds only tweaks/folders whose id isn't already present; existing ones are untouched.
 	@discardableResult
-	func mergeFromBackup(tweaksDir: URL) -> Int {
-		var added = 0
-		if let data = try? Data(contentsOf: tweaksDir.appendingPathComponent("library.json")) {
-			let incoming = TweakManager.decodeLenientArray(ManagedTweak.self, from: data)
-			let existing = Set(tweaks.map { $0.id })
-			for tweak in incoming where !existing.contains(tweak.id) {
-				let src = tweaksDir.appendingPathComponent(tweak.id.uuidString)
-				let dst = _fm.tweaksLibrary(tweak.id.uuidString)
-				if !_fm.fileExists(atPath: dst.path), _fm.fileExists(atPath: src.path) {
-					try? _fm.createDirectoryIfNeeded(at: _fm.tweaksLibrary)
-					try? _fm.copyItem(at: src, to: dst)
+	func mergeFromBackup(tweaksDir: URL) throws -> Int {
+		let incoming = try JSONDecoder().decode([ManagedTweak].self, from: Data(contentsOf: tweaksDir.appendingPathComponent("library.json")))
+		let incomingFolders = try JSONDecoder().decode([TweakFolder].self, from: Data(contentsOf: tweaksDir.appendingPathComponent("folders.json")))
+		let existing = Set(tweaks.map(\.id))
+		try _fm.createDirectory(at: _fm.tweaksLibrary, withIntermediateDirectories: true)
+		let moves = try incoming.filter { !existing.contains($0.id) }.map { tweak in
+			let src = tweaksDir.appendingPathComponent(tweak.id.uuidString)
+			let dst = _fm.tweaksLibrary(tweak.id.uuidString)
+			guard try _fm.attributesOfItem(atPath: src.path)[.type] as? FileAttributeType == .typeDirectory else {
+				throw CocoaError(.fileReadCorruptFile)
+			}
+			guard !_fm.fileExists(atPath: dst.path), (try? _fm.destinationOfSymbolicLink(atPath: dst.path)) == nil else {
+				throw CocoaError(.fileWriteFileExists)
+			}
+			return (tweak, src, dst)
+		}
+
+		var nextFolders = folders
+		for folder in incomingFolders where !nextFolders.contains(where: { $0.id == folder.id }) {
+			nextFolders.append(folder)
+		}
+		let folderIDs = Set(nextFolders.map(\.id))
+		guard moves.compactMap({ $0.0.folderId }).allSatisfy(folderIDs.contains) else {
+			throw CocoaError(.fileReadCorruptFile)
+		}
+		let foldersURL = _foldersURL, tweaksURL = _manifestURL
+		func hasRegularManifest(at url: URL) throws -> Bool {
+			do {
+				guard try _fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
+					throw CocoaError(.fileReadCorruptFile)
 				}
-				guard _fm.fileExists(atPath: dst.path) else { continue }
-				tweaks.append(tweak)
-				added += 1
+				return true
+			} catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+				return false
 			}
-			_save()
 		}
+		let foldersExist = try hasRegularManifest(at: foldersURL)
+		_ = try hasRegularManifest(at: tweaksURL)
+		let transaction = UUID().uuidString
+		let stagedFoldersURL = foldersURL.appendingPathExtension(transaction)
+		let stagedTweaksURL = tweaksURL.appendingPathExtension(transaction)
+		let backupFoldersURL = stagedFoldersURL.appendingPathExtension("bak")
+		defer {
+			try? _fm.removeItem(at: stagedFoldersURL)
+			try? _fm.removeItem(at: stagedTweaksURL)
+		}
+		let addedTweaks = moves.map { $0.0 }
+		let nextTweaks = tweaks + addedTweaks
+		try persist(nextFolders, to: stagedFoldersURL)
+		try persist(nextTweaks, to: stagedTweaksURL)
 
-		if let data = try? Data(contentsOf: tweaksDir.appendingPathComponent("folders.json")) {
-			let incoming = TweakManager.decodeLenientArray(TweakFolder.self, from: data)
-			let existing = Set(folders.map { $0.id })
-			for folder in incoming where !existing.contains(folder.id) {
-				folders.append(folder)
+		func publish(_ source: URL, to destination: URL) throws {
+			guard rename(source.path, destination.path) == 0 else {
+				throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: destination.path])
 			}
-			_saveFolders()
 		}
-
-		return added
+		var backedUpFolders = false
+		var publishedFolders = false
+		var movedDestinations: [URL] = []
+		do {
+			for (_, src, dst) in moves {
+				try _fm.moveItem(at: src, to: dst)
+				movedDestinations.append(dst)
+			}
+			if foldersExist {
+				try publish(foldersURL, to: backupFoldersURL)
+				backedUpFolders = true
+			}
+			try publish(stagedFoldersURL, to: foldersURL)
+			publishedFolders = true
+			try publish(stagedTweaksURL, to: tweaksURL)
+		} catch {
+			var rollbackError: Error?
+			for dst in movedDestinations.reversed() {
+				do { try _fm.removeItem(at: dst) } catch { rollbackError = error }
+			}
+			if backedUpFolders {
+				try publish(backupFoldersURL, to: foldersURL)
+			} else if publishedFolders {
+				try _fm.removeItem(at: foldersURL)
+			}
+			throw rollbackError ?? error
+		}
+		if backedUpFolders { try? _fm.removeItem(at: backupFoldersURL) }
+		folders = nextFolders
+		tweaks = nextTweaks
+		return addedTweaks.count
 	}
 
 	/// Wipes the entire tweak library — all tweaks, folders, and files on disk.

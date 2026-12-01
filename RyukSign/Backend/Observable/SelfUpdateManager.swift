@@ -47,6 +47,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	@Published private(set) var latestSemver: SelfUpdateRelease?
 	@Published private(set) var available: SelfUpdateRelease?
 	@Published private(set) var isChecking = false
+	private(set) var lastCheckFailed = false
 	@Published var phase: SelfUpdatePhase = .idle
 	@Published var installProgress: Double = 0
 	@Published var presentUpdatePrompt = false
@@ -54,12 +55,11 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	// This fork's builds carry fixes the original repository's releases lack.
 	private let _repo = "oneulddu/RyukSign"
 	private let _perPage = 30
+	static let autoCheckKey = "Feather.selfUpdateAutoCheck"
 
 	private enum Keys {
-		static let autoCheck = "Feather.selfUpdateAutoCheck"
 		static let ignored = "Feather.selfUpdateIgnored"
 		static let certIndex = "Feather.selfUpdateCertIndex"
-		static let lastCheck = "Feather.selfUpdateLastCheck"
 		static let method = "Feather.selfUpdateMethod"
 	}
 
@@ -67,16 +67,24 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	private var _progressHandler: ((Double) -> Void)?
 	private var _flow: Task<Void, Never>?
 
-	private override init() {
+	private let now: () -> Date
+	private static let automaticInterval: TimeInterval = 5 * 60
+	private var lastAutomaticAttempt: Date?
+	private var checkTask: Task<Void, Never>?
+	private var wantsAutomaticPrompt = false
+	private var remindedVersions: Set<String> = []
+
+	private init(now: @escaping () -> Date = Date.init) {
+		self.now = now
 		super.init()
-		UserDefaults.standard.register(defaults: [Keys.autoCheck: true, Keys.certIndex: -1])
+		UserDefaults.standard.register(defaults: [Self.autoCheckKey: true, Keys.certIndex: -1])
 	}
 
 	// MARK: - Settings
 
 	var isAutoCheckEnabled: Bool {
-		get { UserDefaults.standard.bool(forKey: Keys.autoCheck) }
-		set { UserDefaults.standard.set(newValue, forKey: Keys.autoCheck) }
+		get { UserDefaults.standard.bool(forKey: Self.autoCheckKey) }
+		set { UserDefaults.standard.set(newValue, forKey: Self.autoCheckKey) }
 	}
 
 	var certIndex: Int {
@@ -89,8 +97,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	}
 
 	func resolvedCertificate() -> CertificatePair? {
-		let idx = certIndex >= 0 ? certIndex : UserDefaults.standard.integer(forKey: "feather.selectedCert")
-		return Storage.shared.getCertificate(for: idx)
+		Storage.shared.selfUpdateCertificate()
 	}
 
 	var method: SelfUpdateMethod {
@@ -140,31 +147,56 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 
 	// MARK: - Check
 
-	@MainActor
-	func checkOnLaunch() async {
-		guard isAutoCheckEnabled else { return }
-		await check()
-		if available != nil { presentUpdatePrompt = true }
+	func remindLaterVersion(_ version: String) {
+		remindedVersions.insert(version)
+		if available?.version == version { presentUpdatePrompt = false }
+	}
+
+	var automaticRelease: SelfUpdateRelease? {
+		guard isAutoCheckEnabled, let available, !remindedVersions.contains(available.version) else { return nil }
+		return available
 	}
 
 	@MainActor
-	func check() async {
-		guard !isChecking else { return }
-		isChecking = true
-		defer { isChecking = false }
-
-		do {
-			let releases = try await fetchReleases(page: 1)
-			latest = releases.first { !$0.isPrerelease } ?? releases.first
-			// Highest version, not newest publication: a rebuild of an older version
-			// published later must not hide a newer one.
-			latestSemver = releases.filter { $0.isSemver && !$0.isPrerelease }
-				.max { Self.compare($0.version, $1.version) == .orderedAscending }
-			UserDefaults.standard.set(Date(), forKey: Keys.lastCheck)
-			recomputeAvailable()
-		} catch {
-			Logger.misc.error("Self-update check failed: \(error.localizedDescription)")
+	func check(automatically: Bool = false) async {
+		if automatically {
+			let attempt = now()
+			guard isAutoCheckEnabled,
+				  lastAutomaticAttempt.map({ attempt.timeIntervalSince($0) >= Self.automaticInterval }) ?? true
+			else {
+				await checkTask?.value
+				return
+			}
+			lastAutomaticAttempt = attempt
+			wantsAutomaticPrompt = true
+			presentUpdatePrompt = false
 		}
+		if let checkTask { await checkTask.value; return }
+		isChecking = true
+		let task = Task {
+			defer {
+				isChecking = false
+				checkTask = nil
+				wantsAutomaticPrompt = false
+			}
+
+			do {
+				let releases = try await fetchReleases(page: 1)
+				latest = releases.first { !$0.isPrerelease } ?? releases.first
+				latestSemver = releases.filter { $0.isSemver && !$0.isPrerelease }
+					.max { Self.compare($0.version, $1.version) == .orderedAscending }
+				recomputeAvailable()
+				lastCheckFailed = false
+				if wantsAutomaticPrompt, automaticRelease != nil {
+					presentUpdatePrompt = true
+				}
+			} catch {
+				lastCheckFailed = true
+				Logger.misc.error("Self-update check failed: \(error.localizedDescription)")
+			}
+		}
+		checkTask = task
+		await task.value
 	}
 
 	private func recomputeAvailable() {
@@ -191,7 +223,9 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 						  userInfo: [NSLocalizedDescriptionKey: String.localized("Couldn't reach GitHub releases.")])
 		}
 
-		let raw = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
+		guard let raw = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+			throw URLError(.cannotParseResponse)
+		}
 		return raw.compactMap(Self.parse)
 	}
 
@@ -337,7 +371,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 		var started = false
 		var ticks = 0
 		while ticks < 2400 && !Task.isCancelled {
-			let raw = await UIApplication.installProgress(for: bundleId) ?? 0
+			let raw = UIApplication.installProgress(for: bundleId) ?? 0
 			if raw > 0 { started = true }
 			_setInstallProgress(started ? min(1, max(0, (raw - 0.6) / 0.3)) : 0)
 			if started && raw == 0 {
@@ -367,7 +401,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 
 		phase = .importing
 		let imported = try await withCheckedThrowingContinuation { (c: CheckedContinuation<AppInfoPresentable, Error>) in
-			FR.handlePackageFile(ipa) { c.resume(with: $0) }
+			FR.handlePackageFile(ipa, policy: .userImport) { c.resume(with: $0) }
 		}
 		try? FileManager.default.removeItem(at: ipa)
 
@@ -377,6 +411,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 
 		phase = .signing
 		var options = OptionsManager.shared.options
+		options.signingOption = .default
 		options.appIdentifier = Bundle.main.bundleIdentifier
 		// A rebuild is tagged X.Y.Z-rN; writing that tag as the version would make
 		// this app non-semver and stop it from ever seeing a later release.

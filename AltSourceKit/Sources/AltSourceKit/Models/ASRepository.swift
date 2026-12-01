@@ -164,6 +164,7 @@ extension ASRepository {
 		public var versionDescription: String?
 
 		public var downloadURL: URL?
+		public var sha256: String?
 
 		public var localizedDescription: String?
 
@@ -253,6 +254,7 @@ extension ASRepository {
 			)
 
 			self.downloadURL = try container.decodeIfPresent(URL.self, forKey: .downloadURL)
+			self.sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
 
 			self.localizedDescription =
 				try container.decodeIfPresent(
@@ -350,7 +352,7 @@ extension ASRepository {
 			case name, subtitle, description
 			case developer = "developerName"
 			case versions, version, versionDate, date, versionDescription, downloadURL,
-				localizedDescription, iconURL, tintColor, size, category, beta
+				localizedDescription, iconURL, tintColor, size, category, beta, sha256
 			case permissions, appPermissions
 			case screenshots, screenshotURLs
 			case marketplaceID
@@ -400,6 +402,7 @@ extension ASRepository {
 			public var date: DateParsed?
 			public var localizedDescription: String?
 			public var downloadURL: URL?
+			public var sha256: String?
 			public var size: UInt?
 			public var minOSVersion: OSVersion?
 
@@ -423,6 +426,7 @@ extension ASRepository {
 					URL.self,
 					forKey: .downloadURL
 				)
+				self.sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
 				self.size =
 					(try? container.decodeIfPresent(UInt.self, forKey: .size))
 					?? (try? container.decodeIfPresent(String.self, forKey: .size))
@@ -441,7 +445,7 @@ extension ASRepository {
 			public enum CodingKeys: String, CodingKey {
 				case version
 				case build = "buildVersion"
-				case date, localizedDescription, downloadURL, size, minOSVersion
+				case date, localizedDescription, downloadURL, size, minOSVersion, sha256
 			}
 		}
 	}

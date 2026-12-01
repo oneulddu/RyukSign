@@ -34,6 +34,7 @@ extension AppIconView {
 // MARK: - View
 struct AppIconView: View {
 	@Binding var currentIcon: String?
+	@State private var _iconError: String?
 
 	// dont translate
 	var sections: [String: [AltIcon]] = [
@@ -66,6 +67,14 @@ struct AppIconView: View {
 		.onAppear {
 			currentIcon = UIApplication.shared.alternateIconName
 		}
+		.alert(
+			.localized("Couldn't Change App Icon"),
+			isPresented: Binding(get: { _iconError != nil }, set: { if !$0 { _iconError = nil } })
+		) {
+			Button(.localized("OK"), role: .cancel) {}
+		} message: {
+			Text(_iconError ?? "")
+		}
 	}
 }
 
@@ -76,8 +85,14 @@ extension AppIconView {
 		icon: AppIconView.AltIcon
 	) -> some View {
 		Button {
-			UIApplication.shared.setAlternateIconName(icon.key) { _ in
-				currentIcon = UIApplication.shared.alternateIconName
+			UIApplication.shared.setAlternateIconName(icon.key) { error in
+				// The completion queue is unspecified.
+				DispatchQueue.main.async {
+					currentIcon = UIApplication.shared.alternateIconName
+					if let error {
+						_iconError = error.localizedDescription
+					}
+				}
 			}
 		} label: {
 			HStack(spacing: 18) {

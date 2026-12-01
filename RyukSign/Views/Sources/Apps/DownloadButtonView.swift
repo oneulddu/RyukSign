@@ -76,9 +76,10 @@ struct DownloadButtonView: View {
 		}
 	}
 
-	private var _hasUpdate: Bool {
-		_updateChecker.updates.contains { update in
-			update.candidates.contains { $0.app.currentUniqueId == app.currentUniqueId }
+	private var _updateCandidate: AppUpdate.Candidate? {
+		guard let url = app.currentDownloadUrl else { return nil }
+		return _updateChecker.updates.lazy.flatMap(\.candidates).first {
+			$0.sourceID == app.sourceIdentifier && SourcesViewModel.listing($0.app, matches: app, at: url)
 		}
 	}
 
@@ -89,8 +90,8 @@ struct DownloadButtonView: View {
 					.transition(.scale.combined(with: .opacity))
 			} else if let installedApp = installedApp {
 				HStack(spacing: 8) {
-					if _hasUpdate {
-						UpdateCapsuleButton { downloadManager.startDownload(for: app) }
+					if let candidate = _updateCandidate {
+						UpdateCapsuleButton { _updateChecker.startUpdate(candidate) }
 							.transition(.scale.combined(with: .opacity))
 					} else if installedApp.isDowngrade {
 						Button {

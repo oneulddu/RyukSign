@@ -8,6 +8,7 @@
 import Foundation
 import UIKit
 import Security
+import NimbleJSON
 
 enum RyukSignAPI {
 	// MARK: - Contact
@@ -45,15 +46,7 @@ enum RyukSignAPI {
 
 	// MARK: - Device Identity
 
-	static var deviceUUID: String? {
-		if let existing = IdentityVault.read(.deviceUUID) {
-			return existing
-		}
-
-		let uuid = UUID().uuidString
-		IdentityVault.write(.deviceUUID, uuid)
-		return uuid
-	}
+	static var deviceUUID: String? { IdentityVault.deviceUUID }
 
 	// MARK: - Premium State
 
@@ -68,118 +61,51 @@ enum RyukSignAPI {
 		}
 	}
 
-	static func savePremiumURLs(_ urls: [URL]) {
-		let strings = urls.map { $0.absoluteString }
-		guard
-			let data = try? JSONEncoder().encode(strings),
-			let encoded = String(data: data, encoding: .utf8)
-		else {
-			return
-		}
-
-		IdentityVault.write(.premiumURLs, encoded)
-	}
-
 	static func getSavedPremiumURLs() -> [URL]? {
-		guard
-			let encoded = IdentityVault.read(.premiumURLs),
-			let data = encoded.data(using: .utf8),
-			let strings = try? JSONDecoder().decode([String].self, from: data)
-		else {
-			return nil
-		}
-
-		let urls = strings.compactMap { URL(string: $0) }
+		let urls = PremiumAuthority.roster
 		return urls.isEmpty ? nil : urls
 	}
 
-	static func clearPremiumIdentity() {
+	static func clearPremiumIdentity() throws {
+		try PremiumAuthority.clear()
+		try clearPremiumHints()
+	}
+
+	static func clearPremiumHints() throws {
+		UserDefaults.standard.removeObject(forKey: premiumSourcesKey)
 		SourceCache.discardLegacyEntries()
 		// Cached URL variants cannot be reconstructed from the remaining source rows.
 		URLCache.shared.removeAllCachedResponses()
-		IdentityVault.delete(.premiumActive)
-		IdentityVault.delete(.premiumURLs)
+		let activeDeleted = IdentityVault.delete(.premiumActive)
+		let urlsDeleted = IdentityVault.delete(.premiumURLs)
+		guard activeDeleted && urlsDeleted else { throw CocoaError(.fileWriteUnknown) }
 	}
 
 	/// Activation survived in the vault but this install has no premium sources.
 	static var hasStoredPremiumButNotLocal: Bool {
-		isPremium && premiumSourceHosts.isEmpty
+		(isPremium || legacyRecoveryHint || !PremiumAuthority.roster.isEmpty) && !PremiumAuthority.hasOrigins
 	}
 
 	// MARK: - Migration
 
-	/// Rebuilds the vault from this install, so a wiped keychain doesn't cost premium access.
-	static func migrateIfNeeded() {
-		let hosts = premiumSourceHosts
-		guard !hosts.isEmpty else { return }
-
-		if !isPremium {
-			isPremium = true
-		}
-
-		guard getSavedPremiumURLs() == nil else { return }
-
-		let premiumURLs = Storage.shared.getSources().compactMap { $0.sourceURL }.filter { url in
-			guard let host = url.host?.lowercased() else { return false }
-			return hosts.contains(host)
-		}
-
-		if !premiumURLs.isEmpty {
-			savePremiumURLs(premiumURLs)
-		}
+	private static var legacyRecoveryHint: Bool {
+		!(UserDefaults.standard.stringArray(forKey: premiumSourcesKey) ?? []).isEmpty || IdentityVault.read(.premiumURLs) != nil
 	}
 
-	// MARK: - Premium Sources Storage (UserDefaults)
+	static func migrateIfNeeded() {
+		UserDefaults.standard.removeObject(forKey: "RyukSign.premiumAuthority.v1")
+		guard legacyRecoveryHint else { return }
+		isPremium = true
+		UserDefaults.standard.removeObject(forKey: premiumSourcesKey)
+		IdentityVault.delete(.premiumURLs)
+	}
+
+	// MARK: - Premium Sources
 
 	private static let premiumSourcesKey = "RyukSign.premiumSourceHosts"
 
-	static var premiumSourceHosts: Set<String> {
-		get {
-			let array = UserDefaults.standard.stringArray(forKey: premiumSourcesKey) ?? []
-			return Set(array)
-		}
-		set {
-			UserDefaults.standard.set(Array(newValue), forKey: premiumSourcesKey)
-		}
-	}
-
-	static func registerPremiumSource(_ url: URL) {
-		guard let host = url.host?.lowercased() else { return }
-		var hosts = premiumSourceHosts
-		hosts.insert(host)
-		premiumSourceHosts = hosts
-	}
-
-	static func registerPremiumSources(_ urls: [URL]) {
-		var hosts = premiumSourceHosts
-		for url in urls {
-			if let host = url.host?.lowercased() {
-				hosts.insert(host)
-			}
-		}
-		premiumSourceHosts = hosts
-	}
-
 	static func isPremiumSource(_ url: URL) -> Bool {
-		guard let host = url.host?.lowercased() else { return false }
-		return premiumSourceHosts.contains(host)
-	}
-
-	/// Unregister a premium source host once no remaining source uses it.
-	static func unregisterPremiumSourceIfNeeded(_ url: URL, remainingSourceURLs: [URL]) {
-		guard let host = url.host?.lowercased() else { return }
-		guard premiumSourceHosts.contains(host) else { return }
-
-		let otherSourcesWithSameHost = remainingSourceURLs.filter { sourceURL in
-			guard let sourceHost = sourceURL.host?.lowercased() else { return false }
-			return sourceHost == host
-		}
-
-		if otherSourcesWithSameHost.isEmpty {
-			var hosts = premiumSourceHosts
-			hosts.remove(host)
-			premiumSourceHosts = hosts
-		}
+		PremiumAuthority.contains(url)
 	}
 
 	static func authHeaders(for url: URL) -> [String: String] {
@@ -207,15 +133,12 @@ enum RyukSignAPI {
 	}
 
 	static func applyAuthHeaders(to request: inout URLRequest) {
-		guard let url = request.url, isPremiumSource(url), let uuid = deviceUUID else {
-			return
-		}
-		request.setValue(uuid, forHTTPHeaderField: "ryukSignUUID")
+		request.setValue(request.url.flatMap { authHeaders(for: $0)["ryukSignUUID"] }, forHTTPHeaderField: "ryukSignUUID")
 	}
 
 	// MARK: - Excluded Sources
 
-	private static let excludedSourcesKey = "RyukSign.excludedSourceIdentifiers"
+	private static let excludedSourcesKey = SourcePreferenceKey.exclusions.rawValue
 
 	/// Set of source identifiers excluded from "All Repositories"
 	static var excludedSourceIdentifiers: Set<String> {

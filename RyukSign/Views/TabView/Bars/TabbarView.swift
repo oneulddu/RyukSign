@@ -13,6 +13,7 @@ struct TabbarView: View {
     @ObservedObject private var _tweakManager = TweakManager.shared
     @ObservedObject private var _tabPrefs = TabBarPreferences.shared
     @AppStorage("Feather.showSourcesUpdateBadge") private var _showSourcesUpdateBadge: Bool = true
+    @AppStorage("Feather.showLibraryUpdateBadge") private var _showLibraryUpdateBadge: Bool = true
 
     private var _visibleDefaultTabs: [TabEnum] {
         _tabPrefs.visibleTabs
@@ -32,6 +33,7 @@ struct TabbarView: View {
 
     private func _badge(for tab: TabEnum) -> Int {
         if tab == .sources && _showSourcesUpdateBadge { return updateChecker.updateCount }
+        if tab == .library && _showLibraryUpdateBadge { return updateChecker.updateCount }
         if tab == .tweaks { return _tweakManager.defaultInjectCount }
         return 0
     }
@@ -43,6 +45,7 @@ struct TabbarView: View {
                     .environmentObject(tabSelection)
                     .tabItem {
                         Label(placed.tab.title, systemImage: placed.tab.icon)
+                            .environment(\.symbolVariants, _tabPrefs.usesFilledSymbols ? .fill : .none)
                     }
                     .badge(_badge(for: placed.tab))
                     .tag(placed.tab)

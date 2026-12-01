@@ -70,6 +70,29 @@ extension Entry.LocalFileHeader {
 }
 
 extension Entry.CentralDirectoryStructure {
+    func data(relocatingTo offset: UInt64) throws -> Data {
+        var bytes = data
+        if relativeOffsetOfLocalHeader != .max {
+            guard var value = UInt32(exactly: offset)?.littleEndian else { throw Archive.ArchiveError.invalidCentralDirectoryOffset }
+            withUnsafeBytes(of: &value) { bytes.replaceSubrange(42..<46, with: $0) }
+        } else {
+            var pos = 0
+            while pos + 4 <= extraFieldData.count {
+                let id: UInt16 = extraFieldData.scanValue(start: pos)
+                let length = Int(extraFieldData.scanValue(start: pos + 2) as UInt16)
+                if id == ExtraFieldHeaderID.zip64ExtendedInformation.rawValue {
+                    let index = Self.size + Int(fileNameLength) + pos + 4 + validFields.prefix { $0 != .relativeOffsetOfLocalHeader }.reduce(0) { $0 + $1.size }
+                    var value = offset.littleEndian
+                    withUnsafeBytes(of: &value) { bytes.replaceSubrange(index..<index+8, with: $0) }
+                    return bytes
+                }
+                pos += 4 + length
+            }
+            throw Archive.ArchiveError.invalidCentralDirectoryOffset
+        }
+        return bytes
+    }
+
     var data: Data {
         var centralDirectorySignature = self.centralDirectorySignature
         var versionMadeBy = self.versionMadeBy
@@ -147,25 +170,5 @@ extension Entry.CentralDirectoryStructure {
                                                                                            fields: self.validFields) {
             self.extraFields = [zip64ExtendedInformation]
         }
-    }
-}
-
-extension Entry.DataDescriptor {
-    init?(data: Data, additionalDataProvider provider: (Int) throws -> Data) {
-        guard data.count == Self.size else { return nil }
-        let signature: UInt32 = data.scanValue(start: 0)
-        // The DataDescriptor signature is not mandatory so we have to re-arrange the input data if it is missing.
-        var readOffset = 0
-        if signature == self.dataDescriptorSignature { readOffset = 4 }
-        self.crc32 = data.scanValue(start: readOffset)
-        readOffset += MemoryLayout<UInt32>.size
-        self.compressedSize = data.scanValue(start: readOffset)
-        readOffset += Self.memoryLengthOfSize
-        self.uncompressedSize = data.scanValue(start: readOffset)
-        // Our add(_ entry:) methods always maintain compressed & uncompressed
-        // sizes and so we don't need a data descriptor for newly added entries.
-        // Data descriptors of already existing entries are manually preserved
-        // when copying those entries to the tempArchive during remove(_ entry:).
-        self.data = Data()
     }
 }
