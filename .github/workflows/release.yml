@@ -160,7 +160,11 @@ jobs:
       - name: Compile RyukSign
         run: |
           agvtool new-version -all $(git rev-parse HEAD)
-          make REVISION="${INPUT_REVISION:-0}"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            make REVISION="${INPUT_REVISION:-0}" XCODEBUILD_EXTRA_FLAGS="-jobs 2 SWIFT_COMPILATION_MODE=incremental"
+          else
+            make REVISION="${INPUT_REVISION:-0}"
+          fi
           mkdir upload
           mv packages/* upload/
 

@@ -5,6 +5,7 @@ TMP := $(TMPDIR)/$(NAME)
 STAGE := $(TMP)/stage
 APP := $(TMP)/Build/Products/Release-$(PLATFORM)
 REVISION ?= 0
+XCODEBUILD_EXTRA_FLAGS ?=
 export REVISION
 
 .PHONY: all clean maccatalyst $(SCHEMES)
@@ -34,7 +35,8 @@ $(SCHEMES):
 	    ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=NO \
 	    SUPPORTS_MACCATALYST=NO \
 	    COMPILER_INDEX_STORE_ENABLE=NO \
-	    DEBUG_INFORMATION_FORMAT=dwarf
+	    DEBUG_INFORMATION_FORMAT=dwarf \
+	    $(XCODEBUILD_EXTRA_FLAGS)
 
 	rm -rf Payload
 	rm -rf $(STAGE)/
