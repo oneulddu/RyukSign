@@ -17,13 +17,19 @@
       "iconURL": "https://raw.githubusercontent.com/oneulddu/RyukSign/refs/heads/main/repo-icon.png",
       "tintColor": "C96FAD",
       "category": "utilities",
-      "version": "4.1.0-r4",
-      "versionDate": "2026-11-20T21:29:55Z",
+      "version": "4.9.0",
+      "versionDate": "2026-12-27T03:27:40Z",
       "versionDescription": "See the GitHub release notes.",
-      "downloadURL": "https://github.com/oneulddu/RyukSign/releases/download/v4.1.0-r4/RyukSign.ipa",
-      "size": 20204607,
+      "downloadURL": "https://github.com/oneulddu/RyukSign/releases/download/v4.9.0/RyukSign.ipa",
+      "size": 37666977,
       "screenshotURLs": [],
       "versions": [
+        {
+          "version": "4.9.0",
+          "date": "2026-12-27T03:27:40Z",
+          "size": 37666977,
+          "downloadURL": "https://github.com/oneulddu/RyukSign/releases/download/v4.9.0/RyukSign.ipa"
+        },
         {
           "version": "4.1.0-r4",
           "date": "2026-11-20T21:29:55Z",
