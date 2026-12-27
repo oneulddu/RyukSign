@@ -109,10 +109,10 @@ extension FileManager {
     }
 }
 extension Bundle { var version:String {"fixture"} }
-enum Zip {
+enum ZipWriter {
     static var onPack: (() throws -> Void)?
     static var corrupt = false
-    static func zipFiles(paths:[URL],zipFilePath:URL,password:String?,progress:((Double)->Void)?) throws {
+    static func write(_ paths:[URL],to zipFilePath:URL) throws {
         try onPack?()
         var contents=[String:Data]()
         let fm = FileManager.default
@@ -136,7 +136,7 @@ enum ArchiveExtraction {
         }
     }
 }
-''' + source.replace("import Zip", "") + "\n" + production("RyukSign/Utilities/Handlers/BackupCrypto.swift", ("NimbleExtensions",)) + "\n" + production("RyukSign/Backend/Observable/SkippedUpdatesManager.swift") + "\n" + library_types + "\n" + repository() + "\n" + declaration(checker, "struct AppUpdate:") + '''
+''' + source + "\n" + production("RyukSign/Utilities/Handlers/BackupCrypto.swift", ("NimbleExtensions",)) + "\n" + production("RyukSign/Backend/Observable/SkippedUpdatesManager.swift") + "\n" + library_types + "\n" + repository() + "\n" + declaration(checker, "struct AppUpdate:") + '''
 struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws -> Self? { nil } }
 ''' + declaration(production("RyukSign/Backend/Storage/AppOrigins.swift"), "final class AppOrigins:").replace("URL.applicationSupportDirectory", "library") + "\nenum PublicProjection {\n" + "\n".join(
     declaration(catalog, s) for s in ("static func digest(_ parts: String...", "static func digest(_ parts: [String]", "static func fingerprint", "struct Library {")
@@ -530,15 +530,15 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
         }
         func entries() throws -> Set<String> { Set(try fm.contentsOfDirectory(atPath:library.path)) }
         let baseline = try entries()
-        Zip.onPack = { withUnsafeCurrentTask { $0?.cancel() } }
+        ZipWriter.onPack = { withUnsafeCurrentTask { $0?.cancel() } }
         let cancelled = Task { try await manager.makeBackup(password:"test",components:[.settings]) }
         do { _ = try await cancelled.value; fatalError("Published cancelled backup") } catch is CancellationError {}
-        Zip.onPack = nil
+        ZipWriter.onPack = nil
         assert(try! entries() == baseline)
-        Zip.corrupt = true
+        ZipWriter.corrupt = true
         do { _ = try await manager.makeBackup(password:"test",components:[.settings]); fatalError("Published invalid sealed backup") }
         catch BackupManager.Failure.nonNative {}
-        Zip.corrupt = false
+        ZipWriter.corrupt = false
         assert(try! entries() == baseline)
         _ = try await manager.restore(preview,selected:ids.filter { $0.key == .setting(explicit) })
         print("PASS: unsupported archives rejected; cancelled and invalid archives leave no output or staging and preserve another inspection")

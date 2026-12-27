@@ -18,7 +18,6 @@
 		3349E7672DEFB46F00E317ED /* IDeviceSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 3349E7662DEFB46F00E317ED /* IDeviceSwift */; };
 		33693A082DC8BF5B00730215 /* AltSourceKit in Frameworks */ = {isa = PBXBuildFile; productRef = 33693A072DC8BF5B00730215 /* AltSourceKit */; };
 		336D43982DB7454A00206400 /* MobileCoreServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 336D43972DB7454A00206400 /* MobileCoreServices.framework */; };
-		3371F7322DA9ECDD00281AC6 /* Zip in Frameworks */ = {isa = PBXBuildFile; productRef = 3371F7312DA9ECDD00281AC6 /* Zip */; };
 		33CF13392DB5ACFB0021D4C5 /* SWCompression in Frameworks */ = {isa = PBXBuildFile; productRef = 33CF13382DB5ACFB0021D4C5 /* SWCompression */; };
 		3A2F0EE62E96DA5A009DE4CE /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3A2F0EBE2E96DA0B009DE4CE /* WidgetKit.framework */; };
 		3A2F0EE72E96DA5A009DE4CE /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3A2F0EC02E96DA0B009DE4CE /* SwiftUI.framework */; };
@@ -181,7 +180,6 @@
 				33CF13392DB5ACFB0021D4C5 /* SWCompression in Frameworks */,
 				33693A082DC8BF5B00730215 /* AltSourceKit in Frameworks */,
 				3A2F0F0D2E976B67009DE4CE /* IDevice in Frameworks */,
-				3371F7322DA9ECDD00281AC6 /* Zip in Frameworks */,
 				FADE000100000000000F0001 /* ZIPFoundation in Frameworks */,
 				330F69032DC03DF500D8C35D /* NimbleViews in Frameworks */,
 				3305BBAC2DB8944200660D45 /* Vapor in Frameworks */,
@@ -280,7 +278,6 @@
 			);
 			name = RyukSign;
 			packageProductDependencies = (
-				3371F7312DA9ECDD00281AC6 /* Zip */,
 				FADE000100000000000F0002 /* ZIPFoundation */,
 				33CF13382DB5ACFB0021D4C5 /* SWCompression */,
 				3305BBAB2DB8944200660D45 /* Vapor */,
@@ -418,7 +415,6 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				3371F5152DA91FDC00281AC6 /* XCLocalSwiftPackageReference "Zsign" */,
-				3371F6F52DA9EBA500281AC6 /* XCRemoteSwiftPackageReference "Zip" */,
 				FADE000100000000000F0003 /* XCLocalSwiftPackageReference "ZIPFoundation" */,
 				33CF13372DB5ACFB0021D4C5 /* XCRemoteSwiftPackageReference "SWCompression" */,
 				3305BBAA2DB8944200660D45 /* XCRemoteSwiftPackageReference "vapor" */,
@@ -1618,14 +1614,6 @@
 				version = 12.8.0;
 			};
 		};
-		3371F6F52DA9EBA500281AC6 /* XCRemoteSwiftPackageReference "Zip" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/marmelroy/Zip";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 2.1.2;
-			};
-		};
 		339776052DC9D05C00642FFB /* XCRemoteSwiftPackageReference "LicensePlist" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/mono0926/LicensePlist";
@@ -1702,11 +1690,6 @@
 		33693A072DC8BF5B00730215 /* AltSourceKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = AltSourceKit;
-		};
-		3371F7312DA9ECDD00281AC6 /* Zip */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 3371F6F52DA9EBA500281AC6 /* XCRemoteSwiftPackageReference "Zip" */;
-			productName = Zip;
 		};
 		339776062DC9D0F800642FFB /* LicensePlistBuildTool */ = {
 			isa = XCSwiftPackageProductDependency;

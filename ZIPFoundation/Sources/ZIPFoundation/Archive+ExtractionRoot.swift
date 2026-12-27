@@ -18,7 +18,7 @@ extension Archive {
     public func extractAll(to directory: URL, bufferSize: Int = defaultReadChunkSize, skipCRC32: Bool = false,
                            useZlib: Bool = true, allowUncontainedSymlinks: Bool = false, progress: Progress? = nil,
                            policy: ArchiveImportPolicy? = nil, limits: ArchiveMetadataLimits = .init(),
-                           availableCapacity: (() -> Int64?)? = nil,
+                           availableCapacity: (() -> Int64?)? = nil, password: String? = nil,
                            checkpoint: (() throws -> Void)? = nil, didPreflight: (() -> Void)? = nil,
                            didExtract: (() -> Void)? = nil) throws {
         guard bufferSize > 0 else { throw ArchiveError.invalidBufferSize }
@@ -33,10 +33,16 @@ extension Archive {
         func name(_ entry: Entry) throws -> [Data] {
             try Self.memberComponents(pathEncoding.map { entry.path(using: $0) } ?? entry.path)
         }
+        func visit(_ body: (Entry) throws -> Void) throws {
+            try forEachEntry(includingEncrypted: password != nil) { entry in
+                if password != nil { try entry.validatePasswordExtraction() }
+                try body(entry)
+            }
+        }
         do {
             struct Edge: Hashable { let parent: Int; let component: Data }
             var prefixes = [Edge: Int](), explicit = Set<Int>(), nameBytes = 0, allocation: UInt64 = 0
-            try forEachEntry { entry in
+            try visit { entry in
                 try checkpoint?()
                 let path = pathEncoding.map { entry.path(using: $0) } ?? entry.path
                 let count = path.utf8.count
@@ -77,7 +83,7 @@ extension Archive {
         progress?.totalUnitCount = total
         didPreflight?()
         var remainingBytes = declaredBytes
-        try forEachEntry { entry in
+        try visit { entry in
             let child = progress.map { parent in
                 let child = makeProgressForReading(entry)
                 parent.addChild(child, withPendingUnitCount: child.totalUnitCount)
@@ -85,7 +91,8 @@ extension Archive {
             }
             var remainingEntry = entry.uncompressedSize
             let checksum = try root.write(entry, parts: name(entry), archive: self, bufferSize: bufferSize,
-                skipCRC32: skipCRC32, useZlib: useZlib, allowExternal: allowUncontainedSymlinks, progress: child, checkpoint: checkpoint) { count in
+                skipCRC32: skipCRC32, useZlib: useZlib, allowExternal: allowUncontainedSymlinks, progress: child, checkpoint: checkpoint,
+                password: password) { count in
                     guard UInt64(count) <= remainingEntry, UInt64(count) <= remainingBytes else { throw ArchiveError.invalidEntrySize }
                     try space(ArchiveImportPolicy.allocatedBytes(UInt64(count), unit: unit))
                     remainingEntry -= UInt64(count)
@@ -293,13 +300,13 @@ final class ExtractionRoot {
 
     func write(_ entry: Entry, parts: [Data], archive: Archive, bufferSize: Int, skipCRC32: Bool,
                useZlib: Bool, allowExternal: Bool, progress: Progress?, checkpoint: (() throws -> Void)?,
-               account: ((Int) throws -> Void)? = nil) throws -> CRC32 {
+               password: String? = nil, account: ((Int) throws -> Void)? = nil) throws -> CRC32 {
         try checkpoint?()
         if progress?.isCancelled == true { throw Archive.ArchiveError.cancelledOperation }
         guard let last = parts.last else {
             guard entry.type == .directory else { throw Archive.ArchiveError.invalidEntryPath }
             return try archive.extract(entry, bufferSize: bufferSize, skipCRC32: skipCRC32, useZlib: useZlib,
-                                       progress: progress, consumer: { _ in try checkpoint?() })
+                                       progress: progress, password: password, consumer: { _ in try checkpoint?() })
         }
         let leaf = String(decoding: last, as: UTF8.self), parents = Array(parts.dropLast())
         func parent(_ create: Bool = false) throws -> Location {
@@ -329,7 +336,7 @@ final class ExtractionRoot {
             guard fstat(fd, &info) == 0 else { throw POSIXError(errno, path: leaf) }
             identity = Identity(info)
         }
-        let crc = try archive.extract(entry, bufferSize: bufferSize, skipCRC32: skipCRC32, useZlib: useZlib, progress: progress) { bytes in
+        let crc = try archive.extract(entry, bufferSize: bufferSize, skipCRC32: skipCRC32, useZlib: useZlib, progress: progress, password: password) { bytes in
             try checkpoint?()
             try account?(bytes.count)
             switch entry.type {

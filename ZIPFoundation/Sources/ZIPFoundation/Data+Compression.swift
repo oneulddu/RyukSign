@@ -62,16 +62,20 @@ extension Data {
     /// - Parameters:
     ///   - size: The uncompressed size of the data to be compressed.
     ///   - bufferSize: The maximum size of the compression buffer.
+    ///   - level: Explicit zlib compression level. Omit to use the platform encoder.
     ///   - provider: A closure that accepts a position and a chunk size. Returns a `Data` chunk.
     ///   - consumer: A closure that processes the result of the compress operation.
     /// - Returns: The checksum of the processed content.
-    public static func compress(size: Int64, bufferSize: Int, provider: Provider, consumer: Consumer) throws -> CRC32 {
+    public static func compress(size: Int64, bufferSize: Int, level: Int32? = nil,
+                                provider: Provider, consumer: Consumer) throws -> CRC32 {
         #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS) || os(watchOS)
-        return try self.process(operation: COMPRESSION_STREAM_ENCODE, size: size, bufferSize: bufferSize,
-                                provider: provider, consumer: consumer)
-        #else
-        return try self.encode(size: size, bufferSize: bufferSize, provider: provider, consumer: consumer)
+        if level == nil {
+            return try self.process(operation: COMPRESSION_STREAM_ENCODE, size: size, bufferSize: bufferSize,
+                                    provider: provider, consumer: consumer)
+        }
         #endif
+        return try self.encode(size: size, bufferSize: bufferSize, level: level ?? Z_DEFAULT_COMPRESSION,
+                               provider: provider, consumer: consumer)
     }
 
     /// Decompress the output of `provider` and pass it to `consumer`.
@@ -211,40 +215,41 @@ private extension compression_stream {
     }
 }
 
-// MARK: - Linux
-
 #else
 import CZlib
+#endif
 
 extension Data {
-    static func encode(size: Int64, bufferSize: Int, provider: Provider, consumer: Consumer) throws -> CRC32 {
+    static func encode(size: Int64, bufferSize: Int, level: Int32, provider: Provider, consumer: Consumer) throws -> CRC32 {
+        guard size >= 0, bufferSize > 0, bufferSize <= Int(UInt32.max) else { throw CompressionError.invalidStream }
         var stream = z_stream()
         let streamSize = Int32(MemoryLayout<z_stream>.size)
-        var result = deflateInit2_(&stream, Z_DEFAULT_COMPRESSION,
+        var result = deflateInit2_(&stream, level,
                                    Z_DEFLATED, -MAX_WBITS, 9, Z_DEFAULT_STRATEGY, ZLIB_VERSION, streamSize)
-        defer { deflateEnd(&stream) }
         guard result == Z_OK else { throw CompressionError.invalidStream }
+        defer { deflateEnd(&stream) }
         var flush = Z_NO_FLUSH
         var position: Int64 = 0
         var zipCRC32 = CRC32(0)
         repeat {
             let readSize = Int(Swift.min((size - position), Int64(bufferSize)))
             var inputChunk = try provider(position, readSize)
+            guard inputChunk.count == readSize else { throw CompressionError.corruptedData }
             zipCRC32 = inputChunk.crc32(checksum: zipCRC32)
             stream.avail_in = UInt32(inputChunk.count)
             try inputChunk.withUnsafeMutableBytes { (rawBufferPointer) in
                 if let baseAddress = rawBufferPointer.baseAddress {
                     let pointer = baseAddress.assumingMemoryBound(to: UInt8.self)
                     stream.next_in = pointer
-                    flush = position + Int64(bufferSize) >= size ? Z_FINISH : Z_NO_FLUSH
+                    flush = position + Int64(readSize) == size ? Z_FINISH : Z_NO_FLUSH
                 } else if rawBufferPointer.count > 0 {
                     throw CompressionError.corruptedData
                 } else {
                     stream.next_in = nil
                     flush = Z_FINISH
                 }
-                var outputChunk = Data(count: bufferSize)
                 repeat {
+                var outputChunk = Data(count: bufferSize)
                     stream.avail_out = UInt32(bufferSize)
                     try outputChunk.withUnsafeMutableBytes { (rawBufferPointer) in
                         guard let baseAddress = rawBufferPointer.baseAddress, rawBufferPointer.count > 0 else {
@@ -258,7 +263,7 @@ extension Data {
 
                     outputChunk.count = bufferSize - Int(stream.avail_out)
                     try consumer(outputChunk)
-                } while stream.avail_out == 0
+                } while stream.avail_in > 0 || (flush == Z_FINISH && result != Z_STREAM_END)
             }
             position += Int64(readSize)
         } while flush != Z_FINISH
@@ -266,8 +271,6 @@ extension Data {
     }
 
 }
-
-#endif
 
 /// The lookup table used to calculate `CRC32` checksums when using the built-in
 /// CRC32 implementation.

@@ -14,61 +14,64 @@ extension Archive {
 
     // MARK: - Reading
 
-    func readUncompressed(entry: Entry, bufferSize: Int, skipCRC32: Bool,
-                          progress: Progress? = nil, with consumer: Consumer) throws -> CRC32 {
-        let size = entry.uncompressedSize
-        return try Data.consumePart(of: Int64(size), chunkSize: bufferSize, skipCRC32: skipCRC32,
-                                    provider: { (_, chunkSize) -> Data in
-                                        return try Data.readChunk(of: chunkSize, from: self.archiveFile)
-                                    }, consumer: { (data) in
-                                        if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
-                                        try consumer(data)
-                                        progress?.completedUnitCount += Int64(data.count)
-                                    })
-    }
-
-    func readCompressed(entry: Entry, bufferSize: Int, skipCRC32: Bool, useZlib: Bool = false,
-                        progress: Progress? = nil, with consumer: Consumer) throws -> CRC32 {
-        let size = entry.compressedSize
-        if useZlib {
-            return try Data.inflateImport(size: size, expectedSize: entry.uncompressedSize,
-                bufferSize: bufferSize, skipCRC32: skipCRC32,
-                provider: { _, count in try Data.readChunk(of: count, from: self.archiveFile) },
-                consumer: { data in
-                    if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
-                    try consumer(data)
-                    progress?.completedUnitCount += Int64(data.count)
-                })
+    func readContent(entry: Entry, bufferSize: Int, skipCRC32: Bool, useZlib: Bool,
+                     provider: Provider, consumer: Consumer) throws -> CRC32 {
+        let skip = skipCRC32 && !entry.isEncrypted
+        if !entry.isCompressed {
+            return try Data.consumePart(of: Int64(entry.uncompressedSize), chunkSize: bufferSize,
+                                        skipCRC32: skip, provider: provider, consumer: consumer)
         }
-        return try Data.decompress(size: Int64(size), bufferSize: bufferSize, skipCRC32: skipCRC32, expectedSize: entry.uncompressedSize,
-                                   provider: { (_, chunkSize) -> Data in
-                                    return try Data.readChunk(of: chunkSize, from: self.archiveFile)
-                                   }, consumer: { (data) in
-                                    if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
-                                    try consumer(data)
-                                    progress?.completedUnitCount += Int64(data.count)
-                                   })
+        let size = entry.compressedSize - (entry.isEncrypted ? UInt64(ZipCrypto.headerSize) : 0)
+        if useZlib || entry.isEncrypted {
+            do {
+                return try Data.inflateImport(size: size, expectedSize: entry.uncompressedSize, bufferSize: bufferSize,
+                                              skipCRC32: skip, provider: provider, consumer: consumer)
+            } catch CocoaError.fileReadCorruptFile where entry.isEncrypted {
+                throw ArchiveError.wrongPassword
+            } catch ArchiveError.invalidEntrySize where entry.isEncrypted {
+                throw ArchiveError.wrongPassword
+            }
+        }
+        return try Data.decompress(size: Int64(size), bufferSize: bufferSize, skipCRC32: skip, expectedSize: entry.uncompressedSize,
+                                   provider: provider, consumer: consumer)
     }
 
     // MARK: - Writing
 
     func writeEntry(uncompressedSize: Int64, type: Entry.EntryType,
-                    compressionMethod: CompressionMethod, bufferSize: Int, progress: Progress? = nil,
-                    provider: Provider) throws -> (sizeWritten: Int64, crc32: CRC32) {
+                    compressionMethod: CompressionMethod, compressionLevel: Int32?, bufferSize: Int, progress: Progress? = nil,
+                    password: String?, provider: Provider) throws -> (sizeWritten: Int64, crc32: CRC32) {
         var checksum = CRC32(0)
         var sizeWritten = Int64(0)
         switch type {
         case .file:
+            var crypto: ZipCrypto?
+            var expected: CRC32?
+            if let password {
+                let crc = try Data.consumePart(of: uncompressedSize, chunkSize: bufferSize, provider: provider, consumer: { _ in })
+                var cipher = ZipCrypto(password: password)
+                sizeWritten = Int64(try Data.write(chunk: cipher.header(checksum: crc), to: archiveFile))
+                crypto = cipher
+                expected = crc
+            }
+            let output: Consumer = { data in
+                let bytes = crypto?.transform(data, decrypt: false) ?? data
+                sizeWritten += Int64(try Data.write(chunk: bytes, to: self.archiveFile))
+            }
+            func input(position: Int64, size: Int) throws -> Data {
+                if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+                let bytes = try provider(position, size)
+                progress?.completedUnitCount += Int64(bytes.count)
+                return bytes
+            }
             switch compressionMethod {
             case .none:
-                (sizeWritten, checksum) = try self.writeUncompressed(size: uncompressedSize,
-                                                                     bufferSize: bufferSize,
-                                                                     progress: progress, provider: provider)
+                checksum = try Data.consumePart(of: uncompressedSize, chunkSize: bufferSize, provider: input, consumer: output)
             case .deflate:
-                (sizeWritten, checksum) = try self.writeCompressed(size: uncompressedSize,
-                                                                   bufferSize: bufferSize,
-                                                                   progress: progress, provider: provider)
+                checksum = try Data.compress(size: uncompressedSize, bufferSize: bufferSize, level: compressionLevel,
+                                             provider: input, consumer: output)
             }
+            if let expected, checksum != expected { throw ArchiveError.invalidCRC32 }
         case .directory:
             _ = try provider(0, 0)
             if let progress = progress { progress.completedUnitCount = progress.totalUnitCount }
@@ -83,7 +86,7 @@ extension Archive {
 
     func writeLocalFileHeader(path: String, compressionMethod: CompressionMethod,
                               size: (uncompressed: UInt64, compressed: UInt64), checksum: CRC32,
-                              modificationDateTime: (UInt16, UInt16)) throws -> LocalFileHeader {
+                              modificationDateTime: (UInt16, UInt16), encrypted: Bool) throws -> LocalFileHeader {
         // We always set Bit 11 in generalPurposeBitFlag, which indicates an UTF-8 encoded path.
         let fileNameData = Data(path.utf8)
         var uncompressedSizeOfLFH = UInt32(0)
@@ -108,7 +111,7 @@ extension Archive {
         }
 
         let localFileHeader = LocalFileHeader(versionNeededToExtract: versionNeededToExtract,
-                                              generalPurposeBitFlag: UInt16(2048),
+                                              generalPurposeBitFlag: (1 << 11) | (encrypted ? 1 : 0),
                                               compressionMethod: compressionMethod.rawValue,
                                               lastModFileTime: modificationDateTime.1,
                                               lastModFileDate: modificationDateTime.0, crc32: checksum,
@@ -191,37 +194,6 @@ extension Archive {
                                              startOfCentralDirectory: offsetOfCDForEOCD)
         _ = try Data.write(chunk: record.data, to: self.archiveFile)
         return (record, zip64EOCD)
-    }
-
-    func writeUncompressed(size: Int64, bufferSize: Int, progress: Progress? = nil,
-                           provider: Provider) throws -> (sizeWritten: Int64, checksum: CRC32) {
-        var position: Int64 = 0
-        var sizeWritten: Int64 = 0
-        var checksum = CRC32(0)
-        while position < size {
-            if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
-            let readSize = (size - position) >= bufferSize ? bufferSize : Int(size - position)
-            let entryChunk = try provider(position, readSize)
-            checksum = entryChunk.crc32(checksum: checksum)
-            sizeWritten += Int64(try Data.write(chunk: entryChunk, to: self.archiveFile))
-            position += Int64(bufferSize)
-            progress?.completedUnitCount = sizeWritten
-        }
-        return (sizeWritten, checksum)
-    }
-
-    func writeCompressed(size: Int64, bufferSize: Int, progress: Progress? = nil,
-                         provider: Provider) throws -> (sizeWritten: Int64, checksum: CRC32) {
-        var sizeWritten: Int64 = 0
-        let consumer: Consumer = { data in sizeWritten += Int64(try Data.write(chunk: data, to: self.archiveFile)) }
-        let checksum = try Data.compress(size: size, bufferSize: bufferSize,
-                                         provider: { (position, size) -> Data in
-                                            if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
-                                            let data = try provider(position, size)
-                                            progress?.completedUnitCount += Int64(data.count)
-                                            return data
-                                         }, consumer: consumer)
-        return(sizeWritten, checksum)
     }
 
     func writeSymbolicLink(size: Int, provider: Provider) throws -> (sizeWritten: Int, checksum: CRC32) {

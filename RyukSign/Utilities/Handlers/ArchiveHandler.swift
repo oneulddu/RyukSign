@@ -7,7 +7,6 @@
 
 import Foundation
 import UIKit.UIApplication
-import Zip
 import SwiftUI
 import IDeviceSwift
 
@@ -121,8 +120,7 @@ final class ArchiveHandler: NSObject {
 }
 
 // MARK: - Coalescing
-/// Zip reports once per entry and an app bundle holds thousands of them; hopping to the main
-/// actor for every one of them stalls SwiftUI for the whole archive.
+/// Dispatching every archive progress update to the main actor stalls SwiftUI.
 final class ProgressGate {
 	private let _lock = NSLock()
 	private var _last = -1.0

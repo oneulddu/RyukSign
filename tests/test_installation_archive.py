@@ -27,7 +27,7 @@ status_method = installer[installer.index('\tprivate func _handle('):installer.i
 stop = installer[installer.index('\tfunc stop()'):installer.index('\n\t// MARK: Pipeline')]
 watch = installer[installer.index('\tstatic let detectsRejectionKey'):].replace('Date()', 'Clock.now')
 server = server.replace('Date()', 'Clock.now')
-for module in ['UIKit.UIApplication', 'Zip', 'IDeviceSwift', 'Vapor', 'NIOSSL', 'NIOTLS']:
+for module in ['UIKit.UIApplication', 'IDeviceSwift', 'Vapor', 'NIOSSL', 'NIOTLS']:
     handler = handler.replace(f'import {module}\n', '')
     server = server.replace(f'import {module}\n', '')
 
@@ -56,7 +56,7 @@ final class Storage {
     func getAppDirectory(for app: AppInfoPresentable) -> URL? { MainActor.preconditionIsolated(); return sourceDirectory }
 }
 enum SigningFileHandlerError: Error { case appNotFound }
-enum ZipCompression: Int { case NoCompression = 0, DefaultCompression = -1 }
+''' + (root / 'RyukSign/Extensions/ZipCompression+cases.swift').read_text() + r'''
 enum AppArchiver {
 ''' + declaration(archiver, 'static func zip(') + '\n' + declaration(archiver, 'static func archive(') + r'''
 }
@@ -64,10 +64,7 @@ enum FileOperations {
     private static var _fm: FileManager { .default }
 ''' + declaration(file_ops, 'static func uniqueURL(') + '\n' + declaration(file_ops, 'static func packageIPA(') + r'''
 }
-struct ArchiveBackend {
-    static let current = ArchiveBackend()
-    var engine: AppArchiver.Type { AppArchiver.self }
-}
+typealias ArchiveEngine = AppArchiver
 extension AppArchiver {
     static var shouldFail = false
     static var lastDestination: URL?
@@ -327,6 +324,15 @@ checks = r'''
     }
     @MainActor static func main() async throws {
         let fm = FileManager.default
+        for (raw, level, exported) in [(0, ZipCompression.NoCompression, ZipCompression.DefaultCompression),
+                                       (1, .BestSpeed, .BestSpeed), (-1, .DefaultCompression, .DefaultCompression),
+                                       (9, .BestCompression, .BestCompression)] {
+            assert(level.rawValue == raw)
+            UserDefaults.standard.setVolatileDomain([ArchiveHandler.compressionKey: raw], forName: UserDefaults.argumentDomain)
+            assert(ArchiveHandler.compressionLevel == level && ArchiveHandler.exportCompression == exported)
+        }
+        UserDefaults.standard.setVolatileDomain([ArchiveHandler.compressionKey: 42], forName: UserDefaults.argumentDomain)
+        assert(ArchiveHandler.exportCompression == .DefaultCompression)
         UserDefaults.standard.setVolatileDomain([ArchiveHandler.compressionKey: ZipCompression.DefaultCompression.rawValue],
                                                 forName: UserDefaults.argumentDomain)
         let root = URL(fileURLWithPath: CommandLine.arguments[1])

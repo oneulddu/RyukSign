@@ -7,7 +7,6 @@
 
 import Foundation
 import CryptoKit
-import Zip
 
 struct BackupComponents: OptionSet, Hashable, Codable {
 	let rawValue: Int
@@ -419,7 +418,7 @@ final class BackupManager {
 
 	private nonisolated static func pack(_ staging: URL, sealed: URL, password: String) async throws {
 		let zip = sealed.deletingLastPathComponent().appendingPathComponent("pack.zip")
-		try Zip.zipFiles(paths: [staging], zipFilePath: zip, password: nil, progress: nil)
+		try ZipWriter.write([staging], to: zip)
 		try Task.checkCancellation()
 		try BackupCrypto.seal(Data(contentsOf: zip), password: password).write(to: sealed)
 	}

@@ -71,6 +71,7 @@ public final class Archive: Sequence {
         case invalidCompressionMethod
         /// Thrown when the stored checksum of an `Entry` doesn't match the checksum during reading.
         case invalidCRC32
+        case wrongPassword
         /// Thrown when an extract, add or remove operation was canceled.
         case cancelledOperation
         /// Thrown when an extract operation was called with zero or negative `bufferSize` parameter.
@@ -292,8 +293,8 @@ public final class Archive: Sequence {
         backingRevision = try diskFD.map { try BackingRevision(Self.descriptorStat($0)) }
     }
 
-    public func forEachEntry(_ body: (Entry) throws -> Void) throws {
-        var cursor = DirectoryCursor(self)
+    public func forEachEntry(includingEncrypted: Bool = false, _ body: (Entry) throws -> Void) throws {
+        var cursor = DirectoryCursor(self, includingEncrypted: includingEncrypted)
         while let entry = try cursor.next() { try body(entry) }
     }
 

@@ -16,7 +16,7 @@ struct FileCompressView: View {
 	@State private var _request: FileCompression
 	@State private var _usesPassword = false
 
-	/// Zip only reads plain passwords back
+	/// Traditional ZIP tools disagree on the encoding of non-ASCII passwords.
 	private var _isPasswordValid: Bool { !_usesPassword || !_request.password.isEmpty && _request.password.allSatisfy(\.isASCII) }
 
 	init(entries: [StorageEntry], onCompress: @escaping (FileCompression) -> Void) {

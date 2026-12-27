@@ -26,12 +26,12 @@ extension Archive {
     ///   - progress: A progress object that can be used to track or cancel the add operation.
     /// - Throws: An error if the source file cannot be read or the receiver is not writable.
     public func addEntry(with path: String, relativeTo baseURL: URL,
-                         compressionMethod: CompressionMethod = .none,
+                         compressionMethod: CompressionMethod = .none, compressionLevel: Int32? = nil,
                          bufferSize: Int = defaultWriteChunkSize, progress: Progress? = nil) throws {
         let fileURL = baseURL.appendingPathComponent(path)
 
         try self.addEntry(with: path, fileURL: fileURL, compressionMethod: compressionMethod,
-                          bufferSize: bufferSize, progress: progress)
+                          compressionLevel: compressionLevel, bufferSize: bufferSize, progress: progress)
     }
 
     /// Write files, directories or symlinks to the receiver.
@@ -39,13 +39,15 @@ extension Archive {
     /// - Parameters:
     ///   - path: The path that is used to identify an `Entry` within the `Archive` file.
     ///   - fileURL: An absolute file URL referring to the resource to add.
+    ///   - password: Enables traditional PKWARE encryption for regular files only.
     ///   - compressionMethod: Indicates the `CompressionMethod` that should be applied to `Entry`.
     ///                        By default, no compression will be applied.
     ///   - bufferSize: The maximum size of the write buffer and the compression buffer (if needed).
     ///   - progress: A progress object that can be used to track or cancel the add operation.
     /// - Throws: An error if the source file cannot be read or the receiver is not writable.
     public func addEntry(with path: String, fileURL: URL, compressionMethod: CompressionMethod = .none,
-                         bufferSize: Int = defaultWriteChunkSize, progress: Progress? = nil) throws {
+                         compressionLevel: Int32? = nil, bufferSize: Int = defaultWriteChunkSize,
+                         progress: Progress? = nil, password: String? = nil) throws {
         let fileManager = FileManager()
         guard fileManager.itemExists(at: fileURL) else {
             throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: fileURL.path])
@@ -66,11 +68,14 @@ extension Archive {
                 throw POSIXError(errno, path: url.path)
             }
             defer { fclose(entryFile) }
-            provider = { _, _ in return try Data.readChunk(of: bufferSize, from: entryFile) }
+            provider = { position, _ in
+                if position == 0, password != nil, fseeko(entryFile, 0, SEEK_SET) != 0 { throw ArchiveError.unreadableArchive }
+                return try Data.readChunk(of: bufferSize, from: entryFile)
+            }
             try self.addEntry(with: path, type: type, uncompressedSize: uncompressedSize,
                               modificationDate: modDate, permissions: permissions,
-                              compressionMethod: compressionMethod, bufferSize: bufferSize,
-                              progress: progress, provider: provider)
+                              compressionMethod: compressionMethod, compressionLevel: compressionLevel, bufferSize: bufferSize,
+                              progress: progress, password: password, provider: provider)
         case .directory:
             provider = { _, _ in return Data() }
             try self.addEntry(with: path.hasSuffix("/") ? path : path + "/",
@@ -79,6 +84,7 @@ extension Archive {
                               compressionMethod: compressionMethod, bufferSize: bufferSize,
                               progress: progress, provider: provider)
         case .symlink:
+            guard password == nil else { throw ArchiveError.invalidEntryPath }
             provider = { _, _ -> Data in
                 let linkDestination = try fileManager.destinationOfSymbolicLink(atPath: fileURL.path)
                 let linkFileSystemRepresentation = fileManager.fileSystemRepresentation(withPath: linkDestination)
@@ -107,16 +113,19 @@ extension Archive {
     ///                        By default, no compression will be applied.
     ///   - bufferSize: The maximum size of the write buffer and the compression buffer (if needed).
     ///   - progress: A progress object that can be used to track or cancel the add operation.
+    ///   - password: Traditional PKWARE encryption requires a CRC pass before writing, so the
+    ///               provider must support restarting at position zero.
     ///   - provider: A closure that accepts a position and a chunk size. Returns a `Data` chunk.
     /// - Throws: An error if the source data is invalid or the receiver is not writable.
     public func addEntry(with path: String, type: Entry.EntryType, uncompressedSize: Int64,
                          modificationDate: Date = Date(), permissions: UInt16? = nil,
-                         compressionMethod: CompressionMethod = .none, bufferSize: Int = defaultWriteChunkSize,
-                         progress: Progress? = nil, provider: Provider) throws {
+                         compressionMethod: CompressionMethod = .none, compressionLevel: Int32? = nil, bufferSize: Int = defaultWriteChunkSize,
+                         progress: Progress? = nil, password: String? = nil, provider: Provider) throws {
         guard self.accessMode != .read else { throw ArchiveError.unwritableArchive }
         // Directories and symlinks cannot be compressed
         guard bufferSize > 0 else { throw ArchiveError.invalidBufferSize }
         guard uncompressedSize >= 0, type != .directory || uncompressedSize == 0 else { throw ArchiveError.invalidEntrySize }
+        guard password == nil || type == .file else { throw ArchiveError.invalidEntryPath }
         guard path.utf8.count <= Int(UInt16.max) else { throw ArchiveError.invalidEntryPath }
         let diskFD = isMemoryArchive ? nil : fileno(archiveFile)
         if let diskFD { try lockForWriting(diskFD) }
@@ -138,11 +147,11 @@ extension Archive {
             // Local File Header
             var localFileHeader = try self.writeLocalFileHeader(path: path, compressionMethod: compressionMethod,
                                                                 size: (UInt64(uncompressedSize), 0), checksum: 0,
-                                                                modificationDateTime: modDateTime)
+                                                                modificationDateTime: modDateTime, encrypted: password != nil)
             // File Data
             let (written, checksum) = try self.writeEntry(uncompressedSize: uncompressedSize, type: type,
-                                                          compressionMethod: compressionMethod, bufferSize: bufferSize,
-                                                          progress: progress) { position, size in
+                                                          compressionMethod: compressionMethod, compressionLevel: compressionLevel, bufferSize: bufferSize,
+                                                          progress: progress, password: password) { position, size in
                 let bytes = try provider(position, size)
                 if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
                 guard bytes.count == size else { throw ArchiveError.invalidEntrySize }
@@ -155,7 +164,10 @@ extension Archive {
             guard fseeko(archiveFile, fileHeaderStart, SEEK_SET) == 0 else { throw ArchiveError.unwritableArchive }
             localFileHeader = try self.writeLocalFileHeader(path: path, compressionMethod: compressionMethod,
                                                             size: (UInt64(uncompressedSize), UInt64(written)),
-                                                            checksum: checksum, modificationDateTime: modDateTime)
+                                                            checksum: checksum, modificationDateTime: modDateTime, encrypted: password != nil)
+            guard localFileHeader.extraFieldLength == 0 || UInt64(uncompressedSize) >= maxUncompressedSize else {
+                throw ArchiveError.invalidEntrySize
+            }
             // Central Directory
             if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
             guard fseeko(archiveFile, startOfCD, SEEK_SET) == 0 else { throw ArchiveError.unwritableArchive }

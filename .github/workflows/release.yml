@@ -8,32 +8,158 @@ on:
         type: string
         default: ''
         required: false
+      runner:
+        description: macOS runner pool
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-26-intel
+          - macos-latest
+      runner_hops:
+        description: Runner pool switches (watchdog only)
+        type: number
+        default: 0
+      sha:
+        description: Original build commit (watchdog only)
+        type: string
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  BUILD_SHA: ${{ inputs.sha || github.sha }}
+  INPUT_REVISION: ${{ inputs.revision }}
+  HOPS: ${{ inputs.runner_hops || 0 }}
 
 jobs:
-  build:
-    runs-on: macos-26
+  runner-watchdog:
+    if: inputs.runner_hops < 3
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v3
-        with:
-          submodules: 'true'
-      
-      - name: Use Xcode 26.6
+      - name: Move a queued build to the next macOS pool
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_RUNNER: ${{ inputs.runner || 'macos-26' }}
+        shell: python
         run: |
-          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          import json
+          import os
+          import subprocess
+          import time
+          from datetime import datetime, timezone
+
+          env = os.environ
+          run_id = env["GITHUB_RUN_ID"]
+          pools = ("macos-26", "macos-26-intel", "macos-latest")
+          current = pools.index(env["CURRENT_RUNNER"])
+          next_pool = pools[(current + 1) % len(pools)]
+          hops = int(env["HOPS"])
+          if hops < 0:
+              raise SystemExit("Invalid runner_hops")
+
+          def build_job():
+              jobs = subprocess.check_output([
+                  "gh", "api", f"repos/{env['GH_REPO']}/actions/runs/{run_id}/jobs"
+              ])
+              return next((j for j in json.loads(jobs)["jobs"] if j["name"] == "build"), None)
+
+          wait_seconds = 45
+          deadline = time.monotonic() + wait_seconds
+          job = build_job()
+          while not job and time.monotonic() < deadline:
+              time.sleep(1)
+              job = build_job()
+          if not job:
+              raise SystemExit("Could not locate build job")
+          created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
+          while job and job["status"] == "queued":
+              remaining = wait_seconds - (datetime.now(timezone.utc) - created).total_seconds()
+              if remaining <= 0:
+                  break
+              time.sleep(min(10, remaining))
+              job = build_job()
+          else:
+              raise SystemExit(0)
+
+          inputs = {
+              "sha": env["BUILD_SHA"],
+              "revision": env["INPUT_REVISION"],
+              "runner": next_pool,
+              "runner_hops": str(hops + 1),
+          }
+          payload = {"ref": env["GITHUB_REF_NAME"], "inputs": inputs, "return_run_details": True}
+          job = build_job()
+          if not job or job["status"] != "queued":
+              raise SystemExit(0)
+          print(f"::warning::No runner after {wait_seconds}s; switching to {next_pool}", flush=True)
+          response = subprocess.check_output([
+              "gh", "api", f"repos/{env['GH_REPO']}/actions/workflows/release.yml/dispatches",
+              "--input", "-", "-H", "X-GitHub-Api-Version: 2022-11-28"
+          ], input=json.dumps(payload), text=True)
+          replacement = str(json.loads(response)["workflow_run_id"])
+          job = build_job()
+          cancel_id = run_id if job and job["status"] == "queued" else replacement
+          subprocess.run(["gh", "run", "cancel", cancel_id], check=True)
+
+  build:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Validate build inputs
+        shell: bash
+        run: |
+          if [[ ! "$HOPS" =~ ^[0-3]$ ]]; then
+            echo "Invalid runner_hops" >&2
+            exit 1
+          fi
+          if [[ ! "$BUILD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Invalid build SHA" >&2
+            exit 1
+          fi
+          revision_pattern='^([1-9][0-9]*)?$'
+          if [[ ! "$INPUT_REVISION" =~ $revision_pattern ]]; then
+            echo "Invalid revision" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          submodules: 'true'
+
+      - name: Select newest Xcode
+        shell: bash
+        run: |
+          SELECTED_XCODE="$({
+            for app in /Applications/Xcode*.app; do
+              if [[ -d "$app" ]]; then
+                if version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"; then
+                  printf '%s\t%s\n' "$version" "$app"
+                fi
+              fi
+            done
+          } | ruby -rrubygems -e '
+            rows = STDIN.each_line.map { |line| line.chomp.split("\t", 2) }
+            selected = rows.max_by { |version, _| Gem::Version.new(version) }
+            puts selected&.last
+          ')"
+          if [[ -z "$SELECTED_XCODE" ]]; then
+            echo "No Xcode installation was found." >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$SELECTED_XCODE/Contents/Developer"
           xcodebuild -version
 
       - name: Compile RyukSign
-        env:
-          INPUT_REVISION: ${{ inputs.revision }}
-        run: | 
+        run: |
           agvtool new-version -all $(git rev-parse HEAD)
-          case "$INPUT_REVISION" in
-            0?*|*[!0-9]*) echo "Invalid revision" >&2; exit 1 ;;
-          esac
           make REVISION="${INPUT_REVISION:-0}"
           mkdir upload
           mv packages/* upload/
@@ -49,10 +175,11 @@ jobs:
           echo "VERSION=${VERSION}" >> $GITHUB_ENV
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: RyukSign v${{ env.VERSION }}
           tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ env.BUILD_SHA }}
           files: |
             upload/*ipa
           generate_release_notes: true
@@ -63,4 +190,6 @@ jobs:
 
   update_repo:
     needs: build
+    permissions:
+      contents: write
     uses: ./.github/workflows/update_repo.yml

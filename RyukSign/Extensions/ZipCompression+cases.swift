@@ -5,12 +5,11 @@
 //  Created by samara on 22.04.2025.
 //
 
-import Zip
-
-extension ZipCompression {
-	static var allCases: [ZipCompression] {
-		[.NoCompression, .BestSpeed, .DefaultCompression, .BestCompression]
-	}
+enum ZipCompression: Int, CaseIterable {
+	case NoCompression = 0
+	case BestSpeed = 1
+	case DefaultCompression = -1
+	case BestCompression = 9
 	
 	var label: String {
 		switch self {

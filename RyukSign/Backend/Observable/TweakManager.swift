@@ -5,7 +5,6 @@
 
 import Foundation
 import NimbleExtensions
-import Zip
 import OSLog
 
 /// Saved as JSON, CoreData starts over when its store is corrupt
@@ -518,9 +517,9 @@ final class TweakManager: ObservableObject {
 				}
 			}
 
-			let safeName = tweak.name.replacingOccurrences(of: "/", with: "_")
+			let safeName = ZipWriter.safeName(tweak.name)
 			let zipURL = exportDir.appendingPathComponent("\(safeName.isEmpty ? "Tweak" : safeName).zip")
-			try Zip.zipFiles(paths: sources, zipFilePath: zipURL, password: nil, progress: nil)
+			try ZipWriter.write(sources, to: zipURL)
 			return zipURL
 		} catch {
 			Logger.misc.error("TweakManager export failed: \(error.localizedDescription)")
@@ -545,12 +544,12 @@ final class TweakManager: ObservableObject {
 		guard !items.isEmpty else { return nil }
 
 		let name = folder(folderId)?.name ?? "Tweaks"
-		let safeName = name.replacingOccurrences(of: "/", with: "_")
+		let safeName = ZipWriter.safeName(name)
 		let exportDir = _fm.uniqueTemporaryDirectory("TweakFolderExport")
 		let zipURL = exportDir.appendingPathComponent("\(safeName).zip")
 		do {
 			try _fm.createDirectoryIfNeeded(at: exportDir)
-			try Zip.zipFiles(paths: items, zipFilePath: zipURL, password: nil, progress: nil)
+			try ZipWriter.write(items, to: zipURL)
 			return zipURL
 		} catch {
 			Logger.misc.error("TweakManager folder export failed: \(error.localizedDescription)")

@@ -6,7 +6,7 @@
 //
 
 import Foundation
-import Zip
+import ZIPFoundation
 import NimbleExtensions
 
 enum FileOperations {
@@ -95,12 +95,10 @@ enum FileOperations {
 	}
 
 	static func extract(_ url: URL, into directory: URL, password: String? = nil, progress: @escaping (Double) -> Void = { _ in }) async throws -> URL {
-		_ = AppArchiver.registerZipExtensions
-
 		let destination = uniqueURL(
 			directory.appendingPathComponent(url.deletingPathExtension().lastPathComponent, isDirectory: true)
 		)
-		try _fm.createDirectory(at: destination, withIntermediateDirectories: true)
+		try _fm.createDirectory(at: destination, withIntermediateDirectories: false)
 
 		do {
 			if url.pathExtension.lowercased() == "deb" {
@@ -115,10 +113,17 @@ enum FileOperations {
 				try await AppArchiver.unzip(url, to: destination, progress: progress)
 			} else {
 				try await Task.detached(priority: .userInitiated) {
-					try ZipListing.requireSafe(url)
+					let archive = try ZipListing.requireSafe(url)
+					guard let password else { throw FileOperationError.wrongPassword }
+					let tracker = Progress(totalUnitCount: 0)
+					let observation = tracker.observe(\.fractionCompleted, options: [.new]) { tracker, _ in
+						progress(tracker.fractionCompleted)
+					}
+					defer { observation.invalidate() }
 					do {
-						try Zip.unzipFile(url, destination: destination, overwrite: true, password: password, progress: progress)
-					} catch where password != nil {
+						try archive.extractAll(to: destination, progress: tracker, policy: .userImport, password: password)
+						progress(1)
+					} catch Archive.ArchiveError.wrongPassword {
 						throw FileOperationError.wrongPassword
 					}
 				}.value

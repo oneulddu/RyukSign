@@ -4,7 +4,6 @@
 //
 
 import Foundation
-import Zip
 
 enum CertificateExporter {
 	static func makeZip(for cert: CertificatePair) -> URL? {
@@ -14,7 +13,7 @@ enum CertificateExporter {
 		else { return nil }
 
 		let name = cert.nickname ?? Storage.shared.getProvisionFileDecoded(for: cert)?.Name ?? "Certificate"
-		let safe = (name as NSString).lastPathComponent.replacingOccurrences(of: "/", with: "_")
+		let safe = ZipWriter.safeName(name)
 		let fm = FileManager.default
 		let dir = fm.uniqueTemporaryDirectory("CertExport")
 		let zipURL = dir.appendingPathComponent("\(safe).zip")
@@ -24,16 +23,11 @@ enum CertificateExporter {
 			try fm.copyItem(at: p12, to: dir.appendingPathComponent("\(safe).p12"))
 			try fm.copyItem(at: provision, to: dir.appendingPathComponent("\(safe).mobileprovision"))
 			try Data((cert.password ?? "").utf8).write(to: dir.appendingPathComponent("password.txt"))
-			try Zip.zipFiles(
-				paths: [
-					dir.appendingPathComponent("\(safe).p12"),
-					dir.appendingPathComponent("\(safe).mobileprovision"),
-					dir.appendingPathComponent("password.txt")
-				],
-				zipFilePath: zipURL,
-				password: nil,
-				progress: nil
-			)
+			try ZipWriter.write([
+				dir.appendingPathComponent("\(safe).p12"),
+				dir.appendingPathComponent("\(safe).mobileprovision"),
+				dir.appendingPathComponent("password.txt")
+			], to: zipURL)
 			return zipURL
 		} catch {
 			return nil

@@ -3,6 +3,7 @@ import Foundation
 extension Archive {
     struct DirectoryCursor {
         let archive: Archive
+        private let includingEncrypted: Bool
         private let start: UInt64
         private let end: UInt64
         private var offset: UInt64
@@ -10,8 +11,9 @@ extension Archive {
         private var occupied = IndexSet()
         private(set) var signed = false
 
-        init(_ archive: Archive) {
+        init(_ archive: Archive, includingEncrypted: Bool = false) {
             self.archive = archive
+            self.includingEncrypted = includingEncrypted
             start = archive.offsetToStartOfCentralDirectory
             offset = start
             end = start + archive.sizeOfCentralDirectory
@@ -30,7 +32,7 @@ extension Archive {
                 return nil
             }
             guard let cd: CentralDirectoryStructure = Data.readStruct(from: file, at: offset, before: end),
-                  !cd.isEncrypted, cd.validFields.isEmpty || cd.zip64ExtendedInformation != nil,
+                  includingEncrypted || !cd.isEncrypted, cd.validFields.isEmpty || cd.zip64ExtendedInformation != nil,
                   cd.diskNumberStart == 0 || (cd.diskNumberStart == .max && cd.zip64ExtendedInformation?.diskNumberStart == 0)
             else { throw ArchiveError.unreadableArchive }
             let localStart = cd.effectiveRelativeOffsetOfLocalHeader
@@ -39,8 +41,9 @@ extension Archive {
                   local.generalPurposeBitFlag == cd.generalPurposeBitFlag else { throw ArchiveError.unreadableArchive }
             let dataStart = localStart + UInt64(LocalFileHeader.size) + UInt64(local.fileNameLength) + UInt64(local.extraFieldLength)
             let compressed = cd.effectiveCompressedSize, plain = cd.effectiveUncompressedSize
-            guard compressed <= start - dataStart, plain <= UInt64(Int64.max),
-                  cd.compressionMethod != CompressionMethod.none.rawValue || compressed == plain else { throw ArchiveError.invalidEntrySize }
+            let headerSize = cd.isEncrypted ? UInt64(ZipCrypto.headerSize) : 0
+            guard compressed >= headerSize, compressed <= start - dataStart, plain <= UInt64(Int64.max),
+                  cd.compressionMethod != CompressionMethod.none.rawValue || compressed - headerSize == plain else { throw ArchiveError.invalidEntrySize }
             let extra = local.extraFields?.compactMap { $0 as? Entry.ZIP64ExtendedInformation }.first
             let lc = local.compressedSize == .max ? extra?.compressedSize : UInt64(local.compressedSize)
             let lu = local.uncompressedSize == .max ? extra?.uncompressedSize : UInt64(local.uncompressedSize)

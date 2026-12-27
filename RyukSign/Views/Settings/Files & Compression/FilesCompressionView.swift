@@ -6,14 +6,12 @@
 //
 
 import SwiftUI
-import Zip
 import NimbleViews
 
 // MARK: - View
 struct FilesCompressionView: View {
 	@AppStorage(ArchiveHandler.compressionKey) private var _compressionLevel: Int = ZipCompression.DefaultCompression.rawValue
 	@AppStorage("Feather.useShareSheetForArchiving") private var _useShareSheet: Bool = false
-	@AppStorage(ArchiveBackend.storageKey) private var _backend: Int = ArchiveBackend.zip.rawValue
 	@AppStorage("RyukSign.useLastExportLocation") private var _useLastExportLocation: Bool = false
 
 	// MARK: Body
@@ -26,15 +24,8 @@ struct FilesCompressionView: View {
 					}
 				}
 				.settingsAnchor(.localized("Compression Level"))
-				Picker(.localized("Compression Engine"), systemImage: "shippingbox", selection: $_backend) {
-					ForEach(ArchiveBackend.allCases, id: \.rawValue) { backend in
-						Text(backend.label).tag(backend.rawValue)
-					}
-				}
-				.settingsAnchor(.localized("Compression Engine"))
 			} footer: {
 				Text(.localized("None installs fastest. Exported IPAs are still compressed with Default so they stay small."))
-				Text(.localized("The engine used to pack signed apps into IPAs. ZIPFoundation can be a more reliable fallback if Zip fails."))
 			}
 
 			Section {

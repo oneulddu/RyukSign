@@ -49,14 +49,13 @@ extension Archive {
     /// - Returns: The checksum of the processed content or 0 if the `skipCRC32` flag was set to `true`..
     /// - Throws: An error if the destination file cannot be written or the entry contains malformed content.
     public func extract(_ entry: Entry, bufferSize: Int = defaultReadChunkSize, skipCRC32: Bool = false, useZlib: Bool = false,
-                        progress: Progress? = nil, consumer: Consumer) throws -> CRC32 {
+                        progress: Progress? = nil, password: String? = nil, consumer: Consumer) throws -> CRC32 {
         guard bufferSize > 0 else {
             throw ArchiveError.invalidBufferSize
         }
         try entry.validateExtraction()
         try validateOwner(of: entry)
         var checksum = CRC32(0)
-        let localFileHeader = entry.localFileHeader
         guard entry.dataOffset <= UInt64(Int64.max) else { throw ArchiveError.invalidLocalHeaderDataOffset }
         guard entry.uncompressedSize <= UInt64(Int64.max), entry.compressedSize <= UInt64(Int64.max) else {
             throw ArchiveError.invalidEntrySize
@@ -64,21 +63,35 @@ extension Archive {
         if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
         guard fseeko(self.archiveFile, off_t(entry.dataOffset), SEEK_SET) == 0 else { throw CocoaError(.fileReadCorruptFile) }
         progress?.totalUnitCount = self.totalUnitCountForReading(entry)
+        var crypto: ZipCrypto?
+        if entry.isEncrypted {
+            try entry.validatePasswordExtraction()
+            guard let password else { throw ArchiveError.wrongPassword }
+            var cipher = ZipCrypto(password: password)
+            let header = try Data.readChunk(of: ZipCrypto.headerSize, from: archiveFile)
+            let check = entry.centralDirectoryStructure.usesDataDescriptor
+                ? UInt8(entry.localFileHeader.lastModFileTime >> 8) : UInt8(entry.checksum >> 24)
+            guard header.count == ZipCrypto.headerSize, cipher.transform(header, decrypt: true).last == check else {
+                throw ArchiveError.wrongPassword
+            }
+            crypto = cipher
+        }
+        let provider: Provider = { _, count in
+            let bytes = try Data.readChunk(of: count, from: self.archiveFile)
+            return crypto?.transform(bytes, decrypt: true) ?? bytes
+        }
         switch entry.type {
         case .file:
-            guard let compressionMethod = CompressionMethod(rawValue: localFileHeader.compressionMethod) else {
-                throw ArchiveError.invalidCompressionMethod
-            }
-            switch compressionMethod {
-            case .none: checksum = try self.readUncompressed(entry: entry, bufferSize: bufferSize,
-                                                             skipCRC32: skipCRC32, progress: progress, with: consumer)
-            case .deflate: checksum = try self.readCompressed(entry: entry, bufferSize: bufferSize,
-                                                              skipCRC32: skipCRC32, useZlib: useZlib, progress: progress, with: consumer)
+            checksum = try readContent(entry: entry, bufferSize: bufferSize, skipCRC32: skipCRC32,
+                                       useZlib: useZlib, provider: provider) { data in
+                if progress?.isCancelled == true { throw ArchiveError.cancelledOperation }
+                try consumer(data)
+                progress?.completedUnitCount += Int64(data.count)
             }
         case .directory:
             if entry.isCompressed {
-                checksum = try readCompressed(entry: entry, bufferSize: bufferSize, skipCRC32: skipCRC32,
-                                              useZlib: useZlib, progress: nil, with: { _ in })
+                checksum = try readContent(entry: entry, bufferSize: bufferSize, skipCRC32: skipCRC32,
+                                           useZlib: useZlib, provider: provider, consumer: { _ in })
             }
             try consumer(Data())
             progress?.completedUnitCount = self.totalUnitCountForReading(entry)
@@ -90,6 +103,7 @@ extension Archive {
             try consumer(data)
             progress?.completedUnitCount = self.totalUnitCountForReading(entry)
         }
+        if entry.isEncrypted, checksum != entry.checksum { throw ArchiveError.wrongPassword }
         return checksum
     }
 
@@ -99,6 +113,15 @@ extension Archive {
 }
 
 extension Entry {
+    public func validatePasswordExtraction() throws {
+        let cd = centralDirectoryStructure
+        guard (cd.externalFileAttributes >> 16) & 0o170000 != 0o120000,
+              !cd.fileNameData.contains(0), cd.generalPurposeBitFlag & 0x2040 == 0 else {
+            throw Archive.ArchiveError.invalidEntryPath
+        }
+        try validateExtraction()
+    }
+
     func validateExtraction() throws {
         guard CompressionMethod(rawValue: localFileHeader.compressionMethod) != nil else { throw Archive.ArchiveError.invalidCompressionMethod }
         if type == .directory, uncompressedSize != 0 { throw Archive.ArchiveError.invalidEntrySize }

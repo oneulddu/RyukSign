@@ -27,6 +27,7 @@ python3 tests/test_macho_patching.py
 python3 tests/test_download_staging.py
 python3 tests/test_download_lifecycle.py
 python3 tests/test_download_transport.py
+python3 tests/test_zip_files.py
 python3 tests/test_archive_extraction.py --checkouts /path/to/SourcePackages/checkouts
 ```
 
@@ -74,6 +75,8 @@ python3 tests/test_archive_extraction.py --checkouts /path/to/SourcePackages/che
   UI, import processing and background-session services are stubs; this does not validate iPhone VPN/DNS.
 - Download staging: same-name downloads keep separate files, cleanup removes only the
   owner's directory, and path-like server filenames stay contained.
+- Files ZIP: SwiftPM security pins, listing, encrypted and plain ZIP round trips,
+  malformed input rejection, and interoperability with Info-ZIP and Python.
 - Archive extraction: ZIP/TAR/DEB path containment, symlinks, collisions, CRC,
   progress, ZIP64 variants, and both decoders at several buffer sizes. It compiles
   the vendored ZIPFoundation and the pinned SWCompression/BitByteData checkouts from
