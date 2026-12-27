@@ -53,7 +53,7 @@ struct UpdatesEnvelope: Codable {
 	}
 	static func validated(_ data: Data, now: Date) -> Self? {
 		guard data.count <= maxBytes, let envelope = try? JSONDecoder().decode(Self.self, from: data),
-			  envelope.version == 1, envelope.lastChecked <= now, now.timeIntervalSince(envelope.lastChecked) < validity,
+			  envelope.version == 1, !(now < envelope.lastChecked), now.timeIntervalSince(envelope.lastChecked) < validity,
 			  envelope.count >= 0, envelope.rows.count == min(envelope.count, maxRows),
 			  envelope.rows.allSatisfy({ !$0.name.isEmpty && $0.name.utf8.count <= 400 && $0.version.utf8.count <= 192 && ($0.png.map(validIcon) ?? true) })
 		else { return nil }

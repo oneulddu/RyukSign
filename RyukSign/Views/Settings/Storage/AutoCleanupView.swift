@@ -16,7 +16,7 @@ struct AutoCleanupView: View {
 	@AppStorage(LibraryReplacement.sameKey) private var replaceSame = false
 	@AppStorage(LibraryReplacement.signedKey) private var replaceSigned = false
 
-	@AppStorage(InstallCleanup.deleteKey) private var _deleteAfterInstall: Bool = false
+	@AppStorage(InstallCleanup.signedAppKey) private var _signedApp = InstallCleanup.SignedApp.stored
 	@AppStorage(InstallCleanup.clearCacheKey) private var _clearCacheAfterInstall: Bool = false
 	@AppStorage(InstallCleanup.otherVersionsKey) private var _otherVersions: InstallCleanup.OtherVersions = .keep
 	@AppStorage(InstallCleanup.otherVersionsScopeKey) private var _otherVersionsScope: InstallCleanup.OtherVersionsScope = .all
@@ -39,10 +39,17 @@ struct AutoCleanupView: View {
 			}
 
 			NBSection(.localized("After Installing")) {
-				Toggle(.localized("Delete Signed App"), isOn: $_deleteAfterInstall)
+				Picker(selection: $_signedApp) {
+					ForEach(InstallCleanup.SignedApp.allCases, id: \.self) { Text($0.title).tag($0) }
+				} label: {
+					HStack(spacing: 8) {
+						Text(.localized("Signed App"))
+						NewTag(setting: "offload")
+					}
+				}
 				Toggle(.localized("Clear Cache"), isOn: $_clearCacheAfterInstall)
 			} footer: {
-				Text(.localized("Installed apps stay on your device. Cache is icons and web data, rebuilt as you browse."))
+				Text(.localized("Offload frees the files but keeps the app in your Library with its updates and days left. Cache is icons and web data."))
 			}
 
 			NBSection(.localized("Other Versions")) {

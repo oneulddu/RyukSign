@@ -100,20 +100,25 @@ struct Options: Codable, Equatable {
 	var removeProvisioning: Bool
 	/// Strips embedded Apple Watch companion apps (`Watch/`) before signing
 	var removeWatchApp: Bool
-	/// Merges the app executable's entitlements with the provisioning profile before signing
-	var mergeEntitlements: Bool
+	var removeExtensions: Bool
 	/// Forcefully rename string files for App name
 	var changeLanguageFilesForCustomDisplayName: Bool
 	/// If tweaks should be injected into all app extensions (PlugIns and Extensions)
 	var injectIntoExtensions: Bool
+	/// Swap a same-named dylib from an earlier sign instead of numbering a copy
+	var replaceExistingTweaks: Bool
 	/// Gives each signed app a keychain group derived from its bundle id so apps can't read each other's entries
 	var keychainIsolation: Bool
+	/// Keeps the app's own keychain groups and fills the profile's wildcards with the bundle identifier
+	var mergeEntitlements: Bool
 	/// Injects the bundled fix that makes the document picker import files into the app's own container
 	var fixFilePicker: Bool
-	/// Injects the bundled guard against the bad_query and worse_query sandbox escapes, leaving App Groups usable
+	/// Injects the guard against bad_query, worse_query and hotd0g, App Groups keep working
 	var blockSandboxEscape: Bool
 	/// Signs without App Group entitlements, which the worse_query sandbox escape can't work without
 	var removeAppGroups: Bool
+	/// Scan binaries for escape code before signing
+	var escapeScan: Bool
 	/// Resolved managed-tweak injections for this sign; per-sign working copy only. Optional so old saved options decode.
 	var tweakInjections: [TweakInjectionSpec]? = nil
 	/// Raw Info.plist overrides for this sign, kept as an XML plist blob so any value type survives.
@@ -167,13 +172,16 @@ struct Options: Codable, Equatable {
 		removeURLScheme: false,
 		removeProvisioning: true,
 		removeWatchApp: false,
-		mergeEntitlements: false,
+		removeExtensions: false,
 		changeLanguageFilesForCustomDisplayName: false,
 		injectIntoExtensions: false,
+		replaceExistingTweaks: false,
 		keychainIsolation: false,
+		mergeEntitlements: false,
 		fixFilePicker: false,
 		blockSandboxEscape: false,
 		removeAppGroups: false,
+		escapeScan: false,
 
 		// MARK: Experiments
 		
@@ -300,13 +308,16 @@ extension Options {
 		removeURLScheme = try c.decodeIfPresent(Bool.self, forKey: .removeURLScheme) ?? d.removeURLScheme
 		removeProvisioning = try c.decodeIfPresent(Bool.self, forKey: .removeProvisioning) ?? d.removeProvisioning
 		removeWatchApp = try c.decodeIfPresent(Bool.self, forKey: .removeWatchApp) ?? d.removeWatchApp
-		mergeEntitlements = try c.decodeIfPresent(Bool.self, forKey: .mergeEntitlements) ?? d.mergeEntitlements
+		removeExtensions = try c.decodeIfPresent(Bool.self, forKey: .removeExtensions) ?? d.removeExtensions
 		changeLanguageFilesForCustomDisplayName = try c.decodeIfPresent(Bool.self, forKey: .changeLanguageFilesForCustomDisplayName) ?? d.changeLanguageFilesForCustomDisplayName
 		injectIntoExtensions = try c.decodeIfPresent(Bool.self, forKey: .injectIntoExtensions) ?? d.injectIntoExtensions
+		replaceExistingTweaks = try c.decodeIfPresent(Bool.self, forKey: .replaceExistingTweaks) ?? d.replaceExistingTweaks
 		keychainIsolation = try c.decodeIfPresent(Bool.self, forKey: .keychainIsolation) ?? d.keychainIsolation
+		mergeEntitlements = try c.decodeIfPresent(Bool.self, forKey: .mergeEntitlements) ?? d.mergeEntitlements
 		fixFilePicker = try c.decodeIfPresent(Bool.self, forKey: .fixFilePicker) ?? d.fixFilePicker
 		blockSandboxEscape = try c.decodeIfPresent(Bool.self, forKey: .blockSandboxEscape) ?? d.blockSandboxEscape
 		removeAppGroups = try c.decodeIfPresent(Bool.self, forKey: .removeAppGroups) ?? d.removeAppGroups
+		escapeScan = try c.decodeIfPresent(Bool.self, forKey: .escapeScan) ?? d.escapeScan
 		// try? so a stale per-sign blob drops instead of resetting the whole struct.
 		tweakInjections = try? c.decode([TweakInjectionSpec].self, forKey: .tweakInjections)
 		infoPlistOverrides = try? c.decode(Data.self, forKey: .infoPlistOverrides)

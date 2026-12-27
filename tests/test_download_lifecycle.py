@@ -58,7 +58,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
     def log_message(self, *args): pass
 
-program = r'''
+program = (root / 'tests/job_activity_fixture.swift').read_text() + r'''
 import Foundation
 import Combine
 // Production cancelDownload removes saved resume data from Documents. Keep that I/O isolated.
@@ -97,6 +97,7 @@ typealias Signed = AppInfoPresentable
 typealias UIImage = URL
 struct CertificatePair {}
 struct Options {
+ var escapeScan = true
  enum SigningOption {case `default`, custom}
  let signingOption = SigningOption.custom
  let post_installAppAfterSigned = true
@@ -138,7 +139,7 @@ enum LibraryReplacement {
  static var signs:[String] = []
  static var releaseCleanup:CheckedContinuation<Void,Never>?
  let app:AppInfoPresentable; var signedApp:Signed?; var appCertificate:CertificatePair?; var appIcon:UIImage?
- init(app:AppInfoPresentable,options:Options) { self.app = app }
+ init(app:AppInfoPresentable,options:Options,escapeReview:EscapeScanGate.Review) { self.app = app }
  func copy() async throws {}
  func modify() async throws { Self.signs.append(app.version); signedApp = app }
  func clean() async throws {
@@ -149,7 +150,7 @@ enum LibraryReplacement {
 struct AppInstaller {
  enum Outcome { case cancelled }
  let app:AppInfoPresentable
- func stop() {}; func start(completion:(Result<Outcome,Error>)->Void) { fatalError("Cancelled batch installed an app") }
+ func stop() {}; func start(remaining:Int,completion:(Result<Outcome,Error>)->Void) { fatalError("Cancelled batch installed an app") }
 }
 enum InstallCleanup { static func stage(_ app:AppInfoPresentable) {} }
 enum FR {
@@ -172,11 +173,20 @@ extension String { static func localized(_ value:String, arguments:CVarArg...)->
 class UINotificationFeedbackGenerator { enum Kind { case error }; func notificationOccurred(_ kind:Kind) {} }
 class ErrorDelegate { func showUIErrorMessage(title:String,message:String) {} }
 struct PublicAcquisition: Equatable {}
+struct ImportExpectation: Equatable {}
+struct HeldApps {
+ static let shared = Self()
+ func add(_ app:AppInfoPresentable, report:EscapeReport, installs:Bool) { fatalError("Unexpected held app") }
+}
 struct PublicCatalog {
  static func committed() throws -> Self { Self() }
  func publicPath(_ path:[URL]) -> Bool { path.allSatisfy { $0.scheme == "https" } }
 }
 final class Download {
+ var isPausedByUser = false
+ var canPause: Bool { !isImporting && !isSigning }
+ var origin: AppOrigin?
+ let expectation: ImportExpectation?
  var acquisition:PublicAcquisition?
  var assetTrace:CatalogRedirectTrace?, completedAssetPath:[URL]?
  var premiumAttempt:PremiumAuthority.AttemptKind?
@@ -195,9 +205,13 @@ final class Download {
   beforeStaging?()
   return try stageAfterLookup(at:location,suggestedFilename:suggestedFilename)
  }
- init(id:String,url:URL,appName:String?,appDescription:String?) { self.id=id; self.url=url }
+ init(id:String,url:URL,appName:String?,appDescription:String?,expectation:ImportExpectation? = nil) { self.id=id; self.url=url; self.expectation=expectation }
 }
 final class DownloadManager:NSObject,URLSessionDownloadDelegate,@unchecked Sendable {
+ enum Outcome { case failed, signed, imported }
+ func record(_ download:Download, outcome:Outcome, error:Error? = nil, app:AppInfoPresentable? = nil) {}
+ func adopt(_ task:URLSessionDownloadTask) -> Download? { nil }
+ func finishBackgroundEvents() {}
  func requestNotificationPermissions() {}
  var downloads:[Download]=[]; var liveStarts=0; var isAppInBackground=false; let objectWillChange=Pulse()
  var _foregroundSession:URLSession!; var _backgroundSession:URLSession!
@@ -213,7 +227,7 @@ final class DownloadManager:NSObject,URLSessionDownloadDelegate,@unchecked Senda
  func endLiveActivity() {}
  func forceNextProgressUpdate() {}
  func updateLiveActivity(activeDownloads:[Download]) {}
- func sendCompletionNotification(for download:Download,status:String) {}
+ func sendCompletionNotification(for download:Download,status:String,alert:DownloadAlert = .finished) {}
  var notifications:[(String,String)] = []
  func sendSystemNotification(title:String,body:String,identifier:String) {notifications.append((title,body))}
  func updateLiveActivityWithPausedState(activeDownloads:[Download]) {}

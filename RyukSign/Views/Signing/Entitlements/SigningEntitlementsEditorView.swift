@@ -45,7 +45,7 @@ struct SigningEntitlementsEditorView: View {
 		PlistDiff.flaggedCount(in: _dict, against: _grantedEntitlements)
 	}
 
-	/// Keys whose value differs from the certificate's — the only ones "Reset" has something to reset to.
+	/// Keys with another value than the certificate's, the only ones Reset can do something about
 	private var _mismatchedKeys: [String] {
 		guard let granted = _grantedEntitlements else { return [] }
 		return _dict.keys.filter { PlistDiff.match(key: $0, value: _dict[$0]!, against: granted) == .differs }
@@ -58,8 +58,7 @@ struct SigningEntitlementsEditorView: View {
 
 	private var _keys: [String] {
 		var all = _dict.keys.sorted()
-		// `_flaggedCount > 0` guard: without it, resetting the last mismatch while filtered
-		// leaves the toggle on with nothing left to show and no indication why.
+		// Resetting the last mismatch while filtered would leave an empty list
 		if _flaggedOnly, _flaggedCount > 0, let granted = _grantedEntitlements {
 			all = all.filter { PlistDiff.match(key: $0, value: _dict[$0]!, against: granted) != .matches }
 		}
@@ -137,7 +136,8 @@ extension SigningEntitlementsEditorView {
 		}
 		if _editMode.isEditing {
 			NBToolbarMenu(
-				systemImage: "ellipsis.circle",
+				.localized("More"),
+				systemImage: "ellipsis",
 				style: .icon,
 				placement: .topBarTrailing
 			) {
@@ -149,11 +149,13 @@ extension SigningEntitlementsEditorView {
 					_flaggedOnly.toggle()
 				} label: {
 					Image(systemName: "line.3.horizontal.decrease")
+						.accessibilityLabel(String.localized("Options"))
 						.foregroundStyle(_flaggedCount == 0 ? Color.secondary : (_flaggedOnly ? Color.accentColor : Color.primary))
 				}
 				.disabled(_flaggedCount == 0)
 			}
 			NBToolbarMenu(
+				.localized("Add"),
 				systemImage: "plus",
 				style: .icon,
 				placement: .topBarTrailing
@@ -359,7 +361,7 @@ extension SigningEntitlementsEditorView {
 		}
 	}
 
-	/// A sibling of the row's NavigationLink, never nested in its label — nested buttons there don't reliably receive taps.
+	/// Next to the NavigationLink, buttons nested in its label miss taps
 	@ViewBuilder
 	private func _matchButton(key: String, value: Any) -> some View {
 		if let granted = _grantedEntitlements {

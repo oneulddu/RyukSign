@@ -2,8 +2,6 @@
 //  MergedDownloadsView.swift
 //  RyukSign
 //
-//  Extracted from DownloadHeaderView.swift for maintainability.
-//
 
 import SwiftUI
 import Foundation
@@ -41,6 +39,7 @@ struct MergedDownloadsView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle.fill")
+                            .accessibilityLabel(String.localized("More"))
                             .font(.title3)
                             .foregroundStyle(.secondary)
                             .padding(12)
@@ -72,7 +71,7 @@ struct MergedDownloadsView: View {
                             } label: {
                                 HStack {
                                     Image(systemName: showDetails ? "eye.slash" : "eye")
-                                    Text(showDetails ? "Hide Details" : "Show Details")
+                                    Text(showDetails ? String.localized("Hide Details") : .localized("Show Details"))
                                     Spacer()
                                 }
                                 .padding(.horizontal, 16)

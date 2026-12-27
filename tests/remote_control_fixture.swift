@@ -94,9 +94,26 @@ enum FR {
 		completion(.success("fixture"))
 	}
 }
+struct AnyApp {
+	let base: AppInfoPresentable
+	let archive: Bool
+	var id: String { base.uuid! }
+}
+struct AppOffload {
+	static var shared = Self()
+	var offloaded = false
+	func contains(_ app: AppInfoPresentable) -> Bool { offloaded }
+}
+enum Toast { static func error(_ text: String) {} }
+struct OffloadedError: Error {}
+struct JobActivity { static let shared = Self(); func extendInstall(remaining: Int) {} }
+struct InstallQueueWindow { static let shared = Self(); func ensure() {} }
 final class InstallQueue {
 	static let shared = InstallQueue()
-	func enqueue(_ app: AppInfoPresentable) { FR.operations.append("install:\(app.uuid!)") }
+	var apps = [AnyApp](), isSheetPresented = false
+	let index = 0, isFinished = false
+	func _reset() { apps = [] }
+	func activate() { FR.operations.append("install:\(apps.last!.id)") }
 }
 
 @main struct Fixture {
@@ -123,6 +140,7 @@ final class InstallQueue {
 				else { try c.start(port: Int(args[1])!, reservedPort: 8080) }
 				result = ["port": c.port!]
 			case "stop": c.stop()
+			case "offload": AppOffload.shared.offloaded = args[1] == "on"
 			case "capacity": capacity.withLock { $0 = Int64(args[1]) }
 			case "collected": result = ["bytes": collected.withLock { $0 }]
 			case "execute":

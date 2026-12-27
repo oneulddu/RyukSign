@@ -11,39 +11,46 @@ import NimbleViews
 // MARK: - View
 struct LogsHistoryView: View {
 	@State private var _entries: [LogEntry] = []
+	@State private var _search = ""
+
+	private var _shown: [LogEntry] { LogParser.filter(_entries, matching: _search) }
 
 	// MARK: Body
 	var body: some View {
-		NBNavigationView(.localized("Activity Logs"), displayMode: .inline) {
-			LogConsoleView(entries: _entries, showCategory: true, onRefresh: _load)
-				.background(Color(uiColor: LogConsoleView.consoleBackgroundColor))
-				.ignoresSafeArea(edges: .bottom)
-				.overlay {
-					if _entries.isEmpty {
-						Text(.localized("No logs yet"))
-							.font(.footnote)
-							.foregroundStyle(.white.opacity(0.35))
-					}
+		let shown = _shown
+		LogConsoleView(entries: shown, showCategory: true, onRefresh: _load)
+			.background(Color(uiColor: LogConsoleView.consoleBackgroundColor))
+			.ignoresSafeArea(edges: .bottom)
+			.overlay {
+				if shown.isEmpty {
+					Text(_entries.isEmpty ? .localized("No logs yet") : .localized("No Results"))
+						.font(.footnote)
+						.foregroundStyle(.white.opacity(0.35))
 				}
-				.toolbar {
-					NBToolbarMenu(systemImage: "ellipsis.circle", style: .icon, placement: .topBarTrailing) {
-						Button(.localized("Share"), systemImage: "square.and.arrow.up") {
-							UIActivityViewController.show(activityItems: [FileLogger.logFileURL])
-						}
-						.disabled(_entries.isEmpty)
-						Button(.localized("Refresh"), systemImage: "arrow.clockwise") { _load() }
-						Divider()
-						Button(.localized("Clear"), systemImage: "trash", role: .destructive) {
+			}
+			.searchable(text: $_search, placement: .navigationBarDrawer(displayMode: .always))
+			.toolbar {
+				NBToolbarMenu(systemImage: "ellipsis", style: .icon, placement: .topBarTrailing) {
+					Button(.localized("Share"), systemImage: "square.and.arrow.up") {
+						UIActivityViewController.show(activityItems: [FileLogger.logFileURL])
+					}
+					.disabled(_entries.isEmpty)
+					Button(.localized("Refresh"), systemImage: "arrow.clockwise") { _load() }
+					Divider()
+					Button(.localized("Clear"), systemImage: "trash", role: .destructive) {
+						Confirmation.clearHistory.ask(.localized("Activity Logs"), button: .localized("Clear")) {
 							FileLogger.clear()
 							_entries = []
 						}
 					}
 				}
-				.onAppear(perform: _load)
-				.toolbarBackground(Color(uiColor: LogConsoleView.consoleBackgroundColor), for: .navigationBar)
-				.toolbarBackground(.visible, for: .navigationBar)
-				.toolbarColorScheme(.dark, for: .navigationBar)
-		}
+			}
+			.onAppear(perform: _load)
+			.toolbarBackground(Color(uiColor: LogConsoleView.consoleBackgroundColor), for: .navigationBar)
+			.toolbarBackground(.visible, for: .navigationBar)
+			.toolbarColorScheme(.dark, for: .navigationBar)
+			.navigationTitle(.localized("Activity Logs"))
+			.navigationBarTitleDisplayMode(.inline)
 	}
 
 	private func _load() {

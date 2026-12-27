@@ -2,9 +2,6 @@
 //  WebManagerServer.swift
 //  RyukSign
 //
-//  On-device LAN server to push IPAs/tweaks via browser (HTTP) or mounted drive (WebDAV).
-//  Reuses Vapor from the install server.
-//
 
 import Foundation
 import Vapor
@@ -40,6 +37,39 @@ struct WebManagerAuthMiddleware: AsyncMiddleware {
 	}
 }
 
+final class WebManagerActivityMiddleware: Middleware {
+	private let _lock = NSLock()
+	private var _last = Date()
+	private var _downloads = 0
+
+	var last: Date { _lock.withLock { _downloads > 0 ? Date() : _last } }
+
+	func touch() { _lock.withLock { _last = Date() } }
+
+	func countDownload(_ change: Int) {
+		_lock.withLock {
+			_downloads += change
+			_last = Date()
+		}
+	}
+
+	func respond(to request: Request, chainingTo next: Responder) -> EventLoopFuture<Response> {
+		touch()
+		return next.respond(to: request)
+	}
+}
+
+/// Other websites could post to the server through the user's browser
+struct WebManagerOriginMiddleware: Middleware {
+	func respond(to request: Request, chainingTo next: Responder) -> EventLoopFuture<Response> {
+		let origin = request.headers.first(name: .origin)?.components(separatedBy: "://").last
+		guard request.method == .GET || origin == nil || origin == request.headers.first(name: .host) else {
+			return request.eventLoop.makeSucceededFuture(Response(status: .forbidden))
+		}
+		return next.respond(to: request)
+	}
+}
+
 // MARK: - Routing
 enum WebManagerRouter {
 	enum Destination: String {
@@ -51,7 +81,7 @@ enum WebManagerRouter {
 	static func destination(for url: URL) -> Destination {
 		switch url.pathExtension.lowercased() {
 		case "ipa", "tipa": return .library
-		// .zip unpacked and scanned for injectables — only way to send a .framework dir over the wire.
+		// A zip is the only way to send a .framework folder
 		case "dylib", "deb", "framework", "bundle", "zip": return .tweaks
 		default: return .inbox
 		}
@@ -62,20 +92,14 @@ enum WebManagerRouter {
 		Task { @MainActor in
 			switch dest {
 			case .library:
-				FR.handlePackageFile(url, policy: .userImport) { result in
-					if case .failure(let error) = result {
-						Logger.misc.error("Transfer import failed: \(error.localizedDescription)")
-					}
-					try? FileManager.default.removeItem(at: url)
-				}
+				_importApp(url)
 			case .tweaks:
 				if url.pathExtension.lowercased() == "zip" {
 					_routeZip(url)
 				} else {
-					_ = TweakManager.shared.addTweak(
-						name: url.deletingPathExtension().lastPathComponent,
-						from: url
-					)
+					guard TweakManager.shared.addTweak(name: url.deletingPathExtension().lastPathComponent, from: url) != nil else {
+						return Toast.error(.localized("Couldn't import tweak"))
+					}
 					try? FileManager.default.removeItem(at: url)
 				}
 			case .inbox:
@@ -84,9 +108,20 @@ enum WebManagerRouter {
 		}
 	}
 
-	/// Imports injectables from a .zip; leaves it in the inbox if none found.
+	private static func _importApp(_ url: URL) {
+		FR.handlePackageFile(url, policy: .userImport) { result in
+			if case .failure(let error) = result {
+				Logger.misc.error("Transfer import failed: \(error.localizedDescription)")
+				DispatchQueue.main.async { Toast.error(error.localizedDescription) }
+			}
+			try? FileManager.default.removeItem(at: url)
+		}
+	}
+
+	/// Leaves the zip in the inbox when nothing in it can be injected
 	@MainActor
 	private static func _routeZip(_ url: URL) {
+		guard !ZipListing.wrapsApps(url) else { return _importApp(url) }
 		Task {
 			do {
 				let result = try await TweakExtractor.extract(fromZip: url)
@@ -108,10 +143,12 @@ enum WebManagerRouter {
 						Logger.misc.info("Imported \(added) tweak(s) from \(url.lastPathComponent)")
 					} else {
 						Logger.misc.info("No tweaks found in \(url.lastPathComponent); left in inbox")
+						Toast.error(.localized("Couldn't import tweak"))
 					}
 				}
 			} catch {
 				Logger.misc.error("Zip tweak import failed: \(error.localizedDescription)")
+				await MainActor.run { Toast.error(error.localizedDescription) }
 			}
 		}
 	}
@@ -131,6 +168,9 @@ final class WebManagerServer {
 	private let _onReceive: (String) -> Void
 	private var _app: Application?
 	private var _needsShutdown = false
+	static let activity = WebManagerActivityMiddleware()
+
+	var lastRequest: Date { Self.activity.last }
 
 	init(port: Int, reserving ports: RemoteReservedPorts, auth: Auth?, onReceive: @escaping (String) -> Void) throws {
 		try ports.validate(webManagerPort: port)
@@ -144,6 +184,8 @@ final class WebManagerServer {
 		let app = try _setup()
 		self._app = app
 
+		app.middleware.use(Self.activity)
+		app.middleware.use(WebManagerOriginMiddleware())
 		if let auth = _auth {
 			app.middleware.use(WebManagerAuthMiddleware(username: auth.username, password: auth.password))
 		}
@@ -221,7 +263,7 @@ final class WebManagerServer {
 	// MARK: Setup
 
 	private func _setup() throws -> Application {
-		// Reuse ServerInstaller.env — a second LoggingSystem bootstrap would crash.
+		// A second LoggingSystem bootstrap would crash
 		let app = Application(ServerInstaller.env)
 		app.threadPool = .init(numberOfThreads: 2)
 		app.http.server.configuration.hostname = "0.0.0.0"
@@ -235,7 +277,7 @@ final class WebManagerServer {
 
 	// MARK: Shared helpers (used by +HTTP and +WebDAV)
 
-	/// Maps a request path to a URL inside the inbox; nil on traversal attempts.
+	/// nil when the path leaves the inbox
 	func resolve(_ path: String) -> URL? {
 		let decoded = path.removingPercentEncoding ?? path
 		let components = decoded
@@ -255,7 +297,7 @@ final class WebManagerServer {
 		let decoded = name.removingPercentEncoding ?? name
 		let last = (decoded as NSString).lastPathComponent
 		let cleaned = last.replacingOccurrences(of: "/", with: "_")
-		return cleaned.isEmpty ? "upload-\(UUID().uuidString).bin" : cleaned
+		return ["", ".", ".."].contains(cleaned) ? "upload-\(UUID().uuidString).bin" : cleaned
 	}
 
 	/// Streams a request body to a file, then optionally routes + reports it.
@@ -287,6 +329,7 @@ final class WebManagerServer {
 		request.body.drain { part in
 			switch part {
 			case .buffer(let buffer):
+				Self.activity.touch()
 				do {
 					try handle.write(contentsOf: Data(buffer.readableBytesView))
 				} catch {

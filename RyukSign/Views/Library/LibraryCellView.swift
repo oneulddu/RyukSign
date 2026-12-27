@@ -25,6 +25,7 @@ struct LibraryCellView: View {
 		Storage.shared.getCertificate(from: app)?.revoked == true
 	}
 	
+	@ObservedObject private var _offload = AppOffload.shared
 	var app: AppInfoPresentable
 	@Binding var selectedInfoAppPresenting: AnyApp?
 	@Binding var selectedSigningAppPresenting: AnyApp?
@@ -102,7 +103,15 @@ struct LibraryCellView: View {
 				_toggleSelection()
 			}
 		}
-		.swipeActions {
+		.swipeActions(edge: .trailing) {
+			if !isEditing {
+				Button(.localized("Delete"), systemImage: "trash", role: Confirmation.deleteApps.swipeRole(forOne: true)) {
+					Confirmation.delete([app])
+				}
+				.tint(.red)
+			}
+		}
+		.swipeActions(edge: .leading, allowsFullSwipe: false) {
 			if !isEditing {
 				_actions(for: app)
 			}
@@ -206,15 +215,53 @@ struct LibraryCellView: View {
 extension LibraryCellView {
 	@ViewBuilder
 	private func _actions(for app: AppInfoPresentable) -> some View {
-		Button(.localized("Delete"), systemImage: "trash", role: .destructive) {
-			Storage.shared.deleteApp(for: app)
+		if _offload.contains(app) {
+			if _offload.canDownload(app) {
+				Button(.localized("Download Again"), systemImage: "arrow.down.circle") { _offload.download(app) }.tint(.blue)
+			}
+		} else if app.isSigned {
+			Button(.localized("Re-sign"), systemImage: "signature") {
+				selectedSigningAppPresenting = AnyApp(base: app)
+			}
+			.tint(.indigo)
+		} else {
+			Button(.localized("Install"), systemImage: "square.and.arrow.down") {
+				InstallQueue.shared.enqueue(app)
+			}
+			.tint(.blue)
 		}
+
+		Button(.localized("Get Info"), systemImage: "info.circle") {
+			selectedInfoAppPresenting = AnyApp(base: app)
+		}
+		.tint(.gray)
 	}
 	
 	@ViewBuilder
+	private var _offloadedPill: some View {
+		let canDownload = _offload.canDownload(app)
+		if app.isSigned || canDownload {
+			Button {
+				NBHaptic.tap()
+				_offload.download(app)
+			} label: {
+				HStack(spacing: 8) {
+					Image(systemName: canDownload ? "icloud.and.arrow.down" : "icloud.slash")
+						.font(.subheadline.weight(.semibold))
+						.foregroundStyle(.secondary)
+						.accessibilityLabel(String.localized("Download Again"))
+					FRExpirationPillView(title: .localized("Download"), revoked: certRevoked, expiration: certInfo)
+				}
+			}
+		}
+	}
+
+	@ViewBuilder
 	private func _buttonActions(for app: AppInfoPresentable) -> some View {
 		Group {
-			if app.isSigned {
+			if _offload.contains(app) {
+				_offloadedPill
+			} else if app.isSigned {
 				Button {
 					NBHaptic.tap()
 					InstallQueue.shared.enqueue(app)

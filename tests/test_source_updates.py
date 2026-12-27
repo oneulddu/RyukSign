@@ -133,7 +133,12 @@ final class SkippedUpdatesManager {
  func reloadPreferences() { bundleIDs = Set(UserDefaults.standard.stringArray(forKey:"Feather.skippedUpdateBundleIDs") ?? []) }
 }
 enum AutoSignManager { enum Action: String, CaseIterable { case keep, sign, install; static let current = Self.keep } }
+final class AppOffload {
+ static let shared = AppOffload()
+ func prune(keeping ids: Set<String>) {}
+}
 final class Download {
+ var iconURL: URL?
  let id: String, url: URL, expectation: ImportExpectation?
  init(id: String, url: URL, appName: String?, appDescription: String?, expectation: ImportExpectation?) {
   self.id = id; self.url = url; self.expectation = expectation
@@ -142,7 +147,7 @@ final class Download {
  var action: AutoSignManager.Action?
 }
 struct PublicAcquisition: Equatable {}
-enum PublicCatalog { static func acquisition(_ app: ASRepository.App, url: URL, version: String?) -> PublicAcquisition? { nil } }
+enum PublicCatalog { static func acquisition(_ app: ASRepository.App, url: URL, version: String?, expectation: ImportExpectation?) -> PublicAcquisition? { nil } }
 final class DownloadManager {
  static let shared = DownloadManager()
  var lastURL: URL?
@@ -301,11 +306,11 @@ CHECKS = r'''
   check(!AppUpdateChecker.isNewerVersion("1.2.0", than: "1.2"), "version zero padding")
   let blank = try repo("1", " \n ", "https://example.invalid/blank", id: "bundle.fallback")
   check(blank.apps[0].currentName == "bundle.fallback", "blank names use bundle ID")
-  let favorites = SourceFavorites.shared
-  favorites.toggle(a)
-  check(favorites.contains(a) && !favorites.contains(b), "favorites distinguish source identity")
-  favorites.toggle(a)
-  check(!favorites.contains(a), "favorite toggle removes persisted identity")
+  let favorites = SourceCollections.shared
+  favorites.toggleFavorite(a)
+  check(favorites.isFavorite(a) && !favorites.isFavorite(b), "favorites distinguish source identity")
+  favorites.toggleFavorite(a)
+  check(!favorites.isFavorite(a), "favorite toggle removes persisted identity")
   origins.copy(from: "imported", to: "signed")
   let disk = try JSONDecoder().decode([String: AppOrigin].self, from: Data(contentsOf: Fixture.root.appendingPathComponent("AppOrigins.json")))
   check(disk["signed"] == origin && disk["incomplete"] == origin && disk["orphan"] == nil, "origin copy and prune persist atomically")
@@ -334,7 +339,7 @@ def test_source_updates():
     checker = production("RyukSign/Backend/Observable/AppUpdateChecker.swift", ("AltSourceKit", "CoreData"))
     origins = production("RyukSign/Backend/Storage/AppOrigins.swift").replace(
         "URL.applicationSupportDirectory", "Fixture.root")
-    favorites = production("RyukSign/Backend/Observable/SourceFavorites.swift")
+    favorites = production("RyukSign/Backend/Observable/SourceCollections.swift", ("AltSourceKit",))
     manager = production("RyukSign/Backend/Observable/DownloadManager.swift")
     source_download = manager[manager.index("// MARK: - Source Apps"):]
     model = production("RyukSign/Views/Sources/SourcesViewModel.swift")

@@ -2,8 +2,6 @@
 //  SourceTabBarView.swift
 //  RyukSign
 //
-//  Extracted from SourceAppsTableRepresentableView.swift for maintainability.
-//
 
 import SwiftUI
 import AltSourceKit
@@ -11,6 +9,9 @@ import CoreData
 
 // MARK: - Tab Bar View
 struct SourceTabBarView: View {
+    static let height: CGFloat = 48
+    static let pinsKey = "RyukSign.sourcesPinsTabs"
+
     let selectedTab: SourceAppsView.SourceTab
     let updateCount: Int
     let onTabSelected: (SourceAppsView.SourceTab) -> Void
@@ -25,7 +26,6 @@ struct SourceTabBarView: View {
         }
         .pickerStyle(.segmented)
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color(.systemBackground))
+        .frame(height: Self.height)
     }
 }

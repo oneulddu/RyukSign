@@ -7,11 +7,11 @@ root = Path(__file__).resolve().parents[1] / 'RyukSign/Utilities'
 handlers = root / 'Handlers'
 tweaks = (handlers / 'TweakHandler.swift').read_text().replace('import Zsign\n', '')
 signing = (handlers / 'SigningHandler.swift').read_text()
-jobs = signing[signing.index('\t\tlet hasTweakSpecs'):signing.index('\t\t// iOS "26"')]
+jobs = signing[signing.index('\t\tlet hasTweakSpecs'):signing.index('\t\tif _options.escapeScan')]
 guard = signing[signing.index('\t\tlet handler = ZsignHandler'):signing.index('\n\t\tif\n\t\t\t_options.signingOption')]
 inject = signing[signing.index('\tprivate func _inject(for'):signing.index('\tprivate func _locateMachosAndChangeToSDK26')]
 files = (handlers / 'ZsignHandler.swift').read_text().split('\nstruct SigningValidationError:', 1)[1]
-extensions = (root / 'AppExtensionEnumerator.swift').read_text().split('\t/// Resolves the on-disk', 1)[0] + '}'
+extensions = (root / 'AppExtensionEnumerator.swift').read_text().split('\tstatic func appexNames(for app:', 1)[0] + '}'
 
 program = r'''
 import Foundation
@@ -40,6 +40,7 @@ extension FileManager {
 }
 enum ExtensionTargeting { case all, mainOnly, selected([String]) }
 struct Options {
+    var replaceExistingTweaks = false
     enum InjectFolder: String { case root = "/", frameworks = "/Frameworks/" }
     enum InjectPath: String { case rpath = "@rpath", executable_path = "@executable_path" }
     var injectFolder = InjectFolder.frameworks, injectPath = InjectPath.rpath
@@ -61,12 +62,13 @@ struct TweakInjectionFile {
     var fileType = FileType.appex, config = FileConfig(), enabled = true
 }
 struct TweakInjectionSpec { var files: [TweakInjectionFile]; var enabled = true }
-struct AR {
-    init(with: URL) throws {}
-    struct Member { let name: String; let content: Data }
-    func extract() async throws -> [Member] { fatalError("no .deb fixtures") }
+enum DebArchive {
+    static func extractData(from: URL, into: URL) async throws -> [URL] { fatalError("no .deb fixtures") }
 }
-func extractFile(at: inout URL) throws { fatalError("no .deb fixtures") }
+struct InjectedDylibs {
+    let app: URL
+    func remove(named: String, numbered: Bool) -> Bool { false }
+}
 final class SigningLog {
     static let shared = SigningLog()
     var lines: [String] = []

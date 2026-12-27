@@ -22,6 +22,24 @@ enum InstallCleanup {
 		}
 	}
 
+	enum SignedApp: String, CaseIterable {
+		case keep, offload, delete
+
+		var title: String {
+			switch self {
+			case .keep: .localized("Keep")
+			case .offload: .localized("Offload")
+			case .delete: .localized("Delete")
+			}
+		}
+
+		/// It was a switch between keeping and deleting before
+		static var stored: SignedApp {
+			let defaults = UserDefaults.standard
+			return defaults.string(forKey: signedAppKey).flatMap(SignedApp.init) ?? (defaults.bool(forKey: "Feather.deleteAppAfterInstall") ? .delete : .keep)
+		}
+	}
+
 	enum OtherVersionsScope: String, CaseIterable {
 		case all, signed, imported
 
@@ -87,7 +105,7 @@ enum InstallCleanup {
 		}
 	}
 
-	static let deleteKey = "Feather.deleteAppAfterInstall"
+	static let signedAppKey = "RyukSign.signedAppAfterInstall"
 	static let clearCacheKey = "Feather.clearCacheAfterInstall"
 	static let otherVersionsKey = "RyukSign.olderVersionsAfterInstall"
 	static let otherVersionsScopeKey = "RyukSign.olderVersionsScope"
@@ -106,7 +124,7 @@ enum InstallCleanup {
 
 	static func flush() {
 		let shown = _protectedAppIDs
-		let uuids = _pending.filter { !shown.contains($0) }
+		let uuids = Set(_pending.filter { !shown.contains($0) })
 		guard !uuids.isEmpty else { return }
 		defer { _pending = _pending.filter(shown.contains) }
 
@@ -114,18 +132,24 @@ enum InstallCleanup {
 		let apps = Storage.shared.getAllApps()
 		let others = _otherVersions(of: uuids, in: apps).filter { !shown.contains($0.uuid ?? "") }
 
-		if defaults.bool(forKey: deleteKey) {
-			Storage.shared.deleteApps(apps.filter { uuids.contains($0.uuid ?? "") })
-		}
-
-		if defaults.bool(forKey: clearCacheKey) {
-			StorageManager.purgeCaches()
+		var doomed: [AppInfoPresentable] = []
+		let installed = apps.filter { uuids.contains($0.uuid ?? "") }
+		switch SignedApp.stored {
+		case .delete: doomed += installed
+		case .offload: AppOffload.shared.offload(installed)
+		case .keep: break
 		}
 
 		switch _otherVersionsMode {
-		case .delete: Storage.shared.deleteApps(others)
+		case .delete: doomed += others
 		case .ask: _confirmDeleting(others)
 		case .keep: break
+		}
+
+		Storage.shared.deleteApps(doomed)
+
+		if defaults.bool(forKey: clearCacheKey) {
+			DispatchQueue.global(qos: .utility).async(execute: StorageManager.purgeCaches)
 		}
 	}
 
@@ -140,8 +164,8 @@ enum InstallCleanup {
 		OtherVersions(rawValue: UserDefaults.standard.string(forKey: otherVersionsKey) ?? "") ?? .keep
 	}
 
-	// Bundle id only: a name match could delete an unrelated app.
-	private static func _otherVersions(of uuids: [String], in apps: [AppInfoPresentable]) -> [AppInfoPresentable] {
+	// Bundle id only, a name match could delete an unrelated app
+	private static func _otherVersions(of uuids: Set<String>, in apps: [AppInfoPresentable]) -> [AppInfoPresentable] {
 		guard _otherVersionsMode != .keep else { return [] }
 
 		let defaults = UserDefaults.standard
@@ -177,13 +201,15 @@ enum InstallCleanup {
 		guard !apps.isEmpty else { return }
 
 		let uuids = Set(apps.compactMap(\.uuid))
-		let size = apps.reduce(Int64(0)) { total, app in
-			total + (Storage.shared.getUuidDirectory(for: app).map(FileManager.default.allocatedSize) ?? 0)
-		}
+		let directories = apps.compactMap(Storage.shared.getUuidDirectory(for:))
 		let names = Set(apps.compactMap(\.name)).sorted().joined(separator: ", ")
 
-		// Presenting while the install card animates out drops the alert.
-		DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+		Task {
+			let size = await Task.detached(priority: .userInitiated) {
+				directories.reduce(Int64(0)) { $0 + FileManager.default.allocatedSize(at: $1) }
+			}.value
+			// Presenting while the install card animates out drops the alert.
+			try? await Task.sleep(for: .milliseconds(600))
 			guard let presenter = UIApplication.topViewController() else { return }
 
 			UIAlertController.showAlert(

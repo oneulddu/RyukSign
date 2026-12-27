@@ -41,6 +41,7 @@ import Foundation
 import CoreData
 import Combine
 import OSLog
+enum CertificateReminders { static func reschedule() {} }
 
 extension Logger { static let misc = Logger(subsystem: "CertMigrationTest", category: "test") }
 struct UIImpactFeedbackGenerator {
@@ -78,6 +79,8 @@ extension Storage {
 }
 
 func seedLegacyV1Store() throws {
+    precondition(v1Model.entitiesByName["CertificatePair"]!.attributesByName["sortIndex"] == nil,
+                 "Shipped V1 certificates predate sortIndex")
     let coordinator = NSPersistentStoreCoordinator(managedObjectModel: v1Model)
     try coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: storeURL, options: nil)
     let ctx = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)

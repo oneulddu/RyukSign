@@ -27,11 +27,13 @@ struct LocalOnboarding: View {
 						Text("Semi Local").tag(1)
 					}
 					if method == 0 {
-						Picker("Certificate", selection: $onDevice) {
-							Text("RyukSign SSL").tag(false)
-							Text("On Device").tag(true)
+						if InstallService.isAvailable {
+							Picker("Certificate", selection: $onDevice) {
+								Text("RyukSign SSL").tag(false)
+								Text("On Device").tag(true)
+							}
 						}
-						if onDevice { NavigationLink("On-Device CA Guide") { LocalCertificateGuideView() } }
+						if LocalCertificate.usesOnDevice(onDevice) { NavigationLink("On-Device CA Guide") { LocalCertificateGuideView() } }
 						else { Text("RyukSign SSL is the default. No on-device CA profile is needed.") }
 					}
 				}
@@ -50,7 +52,8 @@ struct LocalOnboarding: View {
 struct LocalCertificateGuideView: View {
 	@Environment(\.scenePhase) private var phase
 	@AppStorage("Feather.serverMethod") private var method = 0
-	@AppStorage(LocalCertificate.enabledKey) private var enabled = false
+	@AppStorage(LocalCertificate.enabledKey) private var onDevice = false
+	private var enabled: Bool { LocalCertificate.usesOnDevice(onDevice) }
 	@StateObject private var trust = OnDeviceTrust()
 	var body: some View {
 		Form {

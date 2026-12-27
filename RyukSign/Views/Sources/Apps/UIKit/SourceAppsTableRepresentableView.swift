@@ -12,8 +12,12 @@ import CoreData
 // MARK: - Representable
 struct SourceAppsTableRepresentableView: UIViewRepresentable {
     @AppStorage("RyukSign.sourcesCombinedNews") private var _combinedNews = true
+    let tabs: SourceTabBarView?
+    let pinnedTitle: PinnedTitle
     let sources: [ASRepository]
     let sourcesVersion: Int
+    let insets: UIEdgeInsets
+    let isCovered: Bool
     @Binding var searchText: String
     @Binding var sortOption: SourceAppsView.SortOption
     @Binding var sortAscending: Bool
@@ -23,8 +27,13 @@ struct SourceAppsTableRepresentableView: UIViewRepresentable {
     let onRefresh: (() async -> Void)?
     
     func makeUIView(context: Context) -> UITableView {
-        let tableView = UITableView(frame: .zero, style: .plain)
+        let tableView = TopAnchoredTableView(frame: .zero, style: .plain)
+        if PinnedHeader.isInBar {
+            tableView.onLayout = { [weak coordinator = context.coordinator, pinnedTitle] in coordinator?.updatePinnedTitle(pinnedTitle, in: $0) }
+        }
         configureTableView(tableView, context: context)
+        context.coordinator.combinedNews = _combinedNews
+        context.coordinator.news = _news
         setupTableHeader(tableView, context: context)
         setupRefreshControl(tableView, context: context)
         animateTableView(tableView, context: context)
@@ -41,7 +50,10 @@ struct SourceAppsTableRepresentableView: UIViewRepresentable {
         tableView.estimatedRowHeight = 80
         tableView.rowHeight = UITableView.automaticDimension
 
-        tableView.contentInsetAdjustmentBehavior = .automatic
+        tableView.contentInsetAdjustmentBehavior = .never
+        tableView.backgroundColor = .clear
+        tableView.sectionFooterHeight = 0
+        tableView.separatorStyle = .none
 
     }
     
@@ -56,34 +68,21 @@ struct SourceAppsTableRepresentableView: UIViewRepresentable {
     }
 
     func setupTableHeader(_ tableView: UITableView, context: Context) {
-        context.coordinator.combinedNews = _combinedNews
-        let news = _news
-        let hasNews = !news.isEmpty
+        let coordinator = context.coordinator
+        let header = SourceListHeader(tabs: tabs, news: coordinator.news)
+        coordinator.headerHost.rootView = header
 
-        guard hasNews else {
-            tableView.tableHeaderView = nil
-            return
+        let height = header.height
+        guard coordinator.headerHeight != height else { return }
+        coordinator.headerHeight = height
+
+        // The table has no width yet while it's being made
+        DispatchQueue.main.async {
+            let view = coordinator.headerHost.view!
+            view.backgroundColor = .clear
+            view.frame = CGRect(x: 0, y: 0, width: tableView.bounds.width, height: height)
+            tableView.tableHeaderView = height > 0 ? view : nil
         }
-
-        let container = UIView()
-        container.backgroundColor = .clear
-
-        let newsHost = UIHostingController(rootView: SourceNewsView(news: news))
-        newsHost.view.translatesAutoresizingMaskIntoConstraints = false
-        newsHost.view.backgroundColor = .clear
-        container.addSubview(newsHost.view)
-
-        let newsHeight: CGFloat = 161
-        NSLayoutConstraint.activate([
-            newsHost.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            newsHost.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            newsHost.view.topAnchor.constraint(equalTo: container.topAnchor),
-            newsHost.view.heightAnchor.constraint(equalToConstant: newsHeight)
-        ])
-
-        container.frame = CGRect(x: 0, y: 0, width: tableView.bounds.width, height: newsHeight)
-
-        tableView.tableHeaderView = container
     }
     
     func setupRefreshControl(_ tableView: UITableView, context: Context) {
@@ -112,11 +111,18 @@ struct SourceAppsTableRepresentableView: UIViewRepresentable {
         coordinator.uiTableView = tableView
         coordinator.onUIReady = onUIReady
         coordinator.onRefresh = onRefresh
+        (tableView as? TopAnchoredTableView)?.isCovered = isCovered
+        if tableView.contentInset != insets {
+            tableView.contentInset = insets
+            tableView.verticalScrollIndicatorInsets = insets
+        }
 
         let changes = detectChanges(coordinator: coordinator)
         if changes.sourcesChanged || changes.newsChanged {
-            setupTableHeader(tableView, context: context)
+            coordinator.combinedNews = _combinedNews
+            coordinator.news = _news
         }
+        setupTableHeader(tableView, context: context)
 
         coordinator.sources = sources
         coordinator.sourcesVersion = sourcesVersion
@@ -144,7 +150,6 @@ struct SourceAppsTableRepresentableView: UIViewRepresentable {
 
         if let scrollId = scrollToAppId {
             coordinator.scrollToApp(withId: scrollId)
-            coordinator.lastScrollToAppId = scrollId
 
             DispatchQueue.main.async {
                 self.scrollToAppId = nil
@@ -158,11 +163,11 @@ struct SourceAppsTableRepresentableView: UIViewRepresentable {
         let searchChanged = coordinator.searchText != searchText
         let sortOptionChanged = coordinator.sortOption != sortOption
         let sortDirectionChanged = coordinator.sortAscending != sortAscending
-        let newsChanged = coordinator.combinedNews != _combinedNews
         let needsReload = sourcesChanged || sortOptionChanged || sortDirectionChanged
+        let newsChanged = coordinator.combinedNews != _combinedNews
         let hasChanges = needsReload || searchChanged || newsChanged
 
-        return (hasChanges, searchChanged, needsReload, sourcesChanged, needsReload, newsChanged)
+        return (hasChanges, searchChanged, needsReload, sourcesChanged, sortOptionChanged || sortDirectionChanged, newsChanged)
     }
     
     func makeCoordinator() -> Coordinator {
@@ -183,7 +188,6 @@ extension SourceAppsTableRepresentableView {
     final class Coordinator: NSObject, UITableViewDataSource, UITableViewDelegate {
         var sources: [ASRepository]
         var sourcesVersion: Int = 0
-        var combinedNews = true
         var searchText: String
         var sortOption: SourceAppsView.SortOption
         var sortAscending: Bool
@@ -192,10 +196,15 @@ extension SourceAppsTableRepresentableView {
         var onRefresh: (() async -> Void)?
         var refreshControl: UIRefreshControl?
 
-        var lastScrollToAppId: String?
+        var news: [ASRepository.News] = []
+        var combinedNews = true
+        let headerHost = UIHostingController(rootView: SourceListHeader(tabs: nil, news: []))
+        var headerHeight: CGFloat = 0
+
         weak var uiTableView: UITableView?
         
         struct Cache {
+            var sortOption = SourceAppsView.SortOption.default
             var allApps: [(source: ASRepository, app: ASRepository.App)] = []
             var sortedApps: [(source: ASRepository, app: ASRepository.App)] = []
             var searchableApps: [(app: (source: ASRepository, app: ASRepository.App), searchString: String)] = []
@@ -225,9 +234,9 @@ extension SourceAppsTableRepresentableView {
         var cache = Cache()
         var highlightState = HighlightState()
         var searchWorkItem: DispatchWorkItem?
-        // True while the cache rebuilds off-main. Stops duplicate builds and keeps
-        // `numberOfSections` from forcing a synchronous build on first mount (~1s freeze).
-        var isBuilding = false
+        var generation = 0
+        var hasBuilt = false
+        var needsBase = true
 
         // Incremental render window for the flat (.default) list: render a page,
         // grow on scroll — keeps reloadData/tab-switches cheap on huge sources.
@@ -301,65 +310,14 @@ extension SourceAppsTableRepresentableView {
         
         // MARK: - Computed Properties
         
-        var allAppsWithSource: [(source: ASRepository, app: ASRepository.App)] {
-            if !cache.allApps.isEmpty {
-                return cache.allApps
-            }
-            
-            cache.allApps = sources.flatMap { source in
-                source.apps.map { (source: source, app: $0) }
-            }
-            
-            cache.searchableApps = cache.allApps.map { entry in
-                let searchComponents = [
-                    entry.app.name,
-                    entry.app.description,
-                    entry.app.subtitle,
-                    entry.app.localizedDescription,
-                    entry.app.id // bundle identifier
-                ].compactMap { $0?.lowercased() }
-                
-                return (app: entry, searchString: searchComponents.joined(separator: " "))
-            }
-            
-            return cache.allApps
-        }
-        
         var sortedApps: [(source: ASRepository, app: ASRepository.App)] {
             // Never build synchronously on main — the flatten+sort over 100k+ apps is
             // the tab-open freeze. If cold, schedule off-main and return what we have;
             // the build reloads the table when it lands.
-            if cache.sortedApps.isEmpty {
-                scheduleSortedAppsBuild()
-            }
+            scheduleSortedAppsBuild()
             return cache.sortedApps
         }
 
-        /// Builds the sorted/base cache off-main, then reloads on main. No-op if already building or empty.
-        func scheduleSortedAppsBuild() {
-            guard !isBuilding, !sources.isEmpty else { return }
-            isBuilding = true
-
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self = self else { return }
-                let newSorted = self.calculateSortedApps()
-
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self else { return }
-                    self.cache.sortedApps = newSorted
-                    self.rebuildSectionMetrics()
-                    self.isBuilding = false
-
-                    guard let tableView = self.uiTableView, tableView.window != nil else {
-                        self.onUIReady?()
-                        return
-                    }
-                    tableView.reloadData()
-                    self.onUIReady?()
-                }
-            }
-        }
-        
         // MARK: - Search Handling
 
         func updateSearchText(_ newSearchText: String) {
@@ -463,5 +421,53 @@ extension SourceAppsTableRepresentableView {
             }
         }
         
+    }
+}
+
+/// Keeps a list that is at the top there when the header above it changes height
+struct SourceListHeader: View {
+    let tabs: SourceTabBarView?
+    let news: [ASRepository.News]
+
+    var height: CGFloat { (tabs == nil ? 0 : SourceTabBarView.height) + (news.isEmpty ? 0 : 161) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            tabs
+            if !news.isEmpty { SourceNewsView(news: news).frame(height: 161) }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+private final class TopAnchoredTableView: UITableView {
+    var onLayout: ((UITableView) -> Void)?
+    var isCovered = false { didSet { if isCovered != oldValue { _connectToPage() } } }
+    private var _top: CGFloat = 0
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?(self)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        DispatchQueue.main.async { [weak self] in self?._connectToPage() }
+    }
+
+    /// The tab bar only shrinks for a list its page knows, SwiftUI doesn't find UIKit ones
+    private func _connectToPage() {
+        guard window != nil else { return }
+        let page = sequence(first: self as UIResponder, next: \.next).lazy
+            .compactMap { $0 as? UIViewController }
+            .first { $0.parent is UINavigationController }
+        page?.setContentScrollView(isCovered ? nil : self, for: .bottom)
+    }
+
+    override func adjustedContentInsetDidChange() {
+        super.adjustedContentInsetDidChange()
+        let wasAtTop = contentOffset.y <= 1 - _top
+        _top = adjustedContentInset.top
+        if wasAtTop, !isTracking, !isDecelerating { contentOffset.y = -_top }
     }
 }

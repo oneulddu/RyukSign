@@ -12,44 +12,70 @@ struct SourcesSettingsView: View {
 	@AppStorage(SourceCache.enabledKey) private var _cacheEnabled = true
 	@AppStorage(SourceCache.refreshKey) private var _refresh = SourceCache.Refresh.halfHour.rawValue
 
+	@AppStorage("Feather.storeCellAppearance") private var _storeCellAppearance = 0
+	@ObservedObject private var _collections = SourceCollections.shared
 	@AppStorage("RyukSign.sourcesShowAppCount") private var _showsAppCount = true
 	@AppStorage("RyukSign.sourcesCombinedNews") private var _combinedNews = true
-	@AppStorage(AppUpdateChecker.newestKey) private var _updateToNewest = false
-	@AppStorage("RyukSign.libraryShowsUpdates") private var _libraryShowsUpdates = true
-	@AppStorage(AppUpdateChecker.singleSourceKey) private var _singleSourceDirectly = true
-	@AppStorage(AppUpdateChecker.groupKey) private var _groupsByApp = true
-	@AppStorage(AppUpdateChecker.updateAllKey) private var _showsUpdateAll = true
-	@AppStorage(AppUpdateChecker.launchCheckKey) private var _checksOnLaunch = true
 
 	@State private var _cacheSize: Int64 = 0
 
 	var body: some View {
 		NBList(.localized("Sources")) {
-			NBSection(.localized("Display")) {
-				Toggle(.localized("Show App Counts"), isOn: $_showsAppCount)
-				Toggle(.localized("News in All Repositories"), isOn: $_combinedNews)
-				PublicationToggle(.news)
+			NBSection(.localized("Store Cell Appearance")) {
+				Picker(.localized("Store Cell Appearance"), selection: $_storeCellAppearance) {
+					NBTitleWithSubtitleView(
+						title: .localized("Standard"),
+						subtitle: .localized("Default style for the app, only includes subtitle.")
+					)
+					.tag(0)
+					NBTitleWithSubtitleView(
+						title: .localized("Big Description"),
+						subtitle: .localized("Adds the localized description of the app.")
+					)
+					.tag(1)
+				}
+				.settingsAnchor(.localized("Store Cell Appearance"))
+				.labelsHidden()
+				.pickerStyle(.inline)
 			}
 
-			NBSection(.localized("Updates")) {
-				Picker(.localized("Update From"), selection: $_updateToNewest) {
-					Text(.localized("Ask Each Time")).tag(false)
-					Text(.localized("Newest Version")).tag(true)
+			NBSection(.localized("Display")) {
+				SourcesLayoutPicker()
+					.settingsAnchor(.localized("Layout"))
+				SourcesHomePicker()
+					.settingsAnchor(.localized("Default View"))
+				NavigationLink {
+					HiddenAppsView()
+				} label: {
+					LabeledContent {
+						Text(verbatim: "\(_collections.hiddenApps.count)")
+					} label: {
+						HStack(spacing: 8) {
+							Text(.localized("Hidden Apps"))
+							NewTag(setting: "hiddenApps")
+						}
+					}
 				}
-				Toggle(.localized("Skip Choice for One Source"), isOn: $_singleSourceDirectly)
-				Toggle(.localized("Group by App"), isOn: $_groupsByApp)
-				Toggle(.localized("Show Update All"), isOn: $_showsUpdateAll)
-				Toggle(.localized("Show in Library"), isOn: $_libraryShowsUpdates)
-				Toggle(.localized("Check on Launch"), isOn: $_checksOnLaunch)
-				NavigationLink(destination: IgnoredUpdatesView()) {
-					Text(.localized("Ignored Updates"))
-				}
+				.settingsAnchor(.localized("Hidden Apps"))
+				Toggle(.localized("Show App Counts"), isOn: $_showsAppCount)
+					.settingsAnchor(.localized("Show App Counts"))
+				Toggle(.localized("News in All Repositories"), isOn: $_combinedNews)
+					.settingsAnchor(.localized("News in All Repositories"))
+				PublicationToggle(.news)
 			} footer: {
-				Text(.localized("Pinned sources and apps found in only one source update right away. Check on Launch loads your sources at startup, following the cache setting."))
+				Text(.localized("Default View is what the Sources tab opens to."))
+			}
+
+			NBSection(.localized("Network")) {
+				NavigationLink(.localized("User-Agent")) {
+					UserAgentView()
+				}
+				.settingsAnchor(.localized("User-Agent"))
 			}
 
 			NBSection(.localized("Cache")) {
 				Toggle(.localized("Keep Sources Offline"), isOn: $_cacheEnabled)
+					.settingsAnchor(.localized("Keep Sources Offline"))
 
 				if _cacheEnabled {
 					Picker(.localized("Refresh"), selection: $_refresh) {
@@ -57,6 +83,7 @@ struct SourcesSettingsView: View {
 							Text(option.title).tag(option.rawValue)
 						}
 					}
+					.settingsAnchor(.localized("Refresh"))
 				}
 
 				Button(role: .destructive) {
@@ -67,7 +94,7 @@ struct SourcesSettingsView: View {
 						Text(.localized("Clear Cache"))
 						Spacer()
 						Text(_cacheSize.formattedFileSize)
-							.foregroundStyle(.secondary)
+							.foregroundColor(.secondary)
 					}
 				}
 				.disabled(_cacheSize == 0)

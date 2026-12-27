@@ -233,7 +233,7 @@ struct PublicCatalog {
 		return accepts(repository, from: source) && accepts(path: path, from: source)
 	}
 
-	@MainActor static func acquisition(_ app: ASRepository.App, url: URL, version: String?) -> PublicAcquisition? {
+	@MainActor static func acquisition(_ app: ASRepository.App, url: URL, version: String?, expectation: ImportExpectation? = nil) -> PublicAcquisition? {
 		guard let id = app.id, let source = app.sourceIdentifier, let policy = try? committed(),
 			  let (sourceRow, repository, path) = SourcesViewModel.shared.anonymousCatalog(for: app),
 			  let row = PublicSourceID(sourceRow), PublicationController.shared.canWitness(row), policy.verifies(sourceRow, repository: repository, path: path),
@@ -241,7 +241,8 @@ struct PublicCatalog {
 			  let selected = version ?? app.currentVersion, let name = listing.name,
 			  policy.listing(listing, asset:url, version:selected)
 		else { return nil }
-		return PublicAcquisition(source: row, origin: .init(source: source, appID: id, name: name, version: selected), asset: url, catalogPath: path)
+		let origin = AppOrigin(source: source, appID: id, name: name, version: selected, downloadURL: url, expectation: expectation)
+		return PublicAcquisition(source: row, origin: origin, asset: url, catalogPath: path)
 	}
 }
 

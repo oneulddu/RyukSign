@@ -26,54 +26,54 @@ extension AppIconView {
 	}
 
 	static func altImage(_ name: String?) -> UIImage {
-		let path = Bundle.main.bundleURL.appendingPathComponent((name ?? "AppIcon60x60") + "@2x.png")
-		return UIImage(contentsOfFile: path.path) ?? UIImage()
+		let base = Bundle.main.bundleURL.appendingPathComponent(name ?? "RyukSign").path
+		return UIImage(contentsOfFile: base + "@3x.png") ?? UIImage(contentsOfFile: base + "@2x.png") ?? UIImage()
 	}
 }
 
 // MARK: - View
 struct AppIconView: View {
-	@Binding var currentIcon: String?
-	@State private var _iconError: String?
+	@State private var _currentIcon = UIApplication.shared.alternateIconName
 
 	// dont translate
-	var sections: [String: [AltIcon]] = [
-		"Main": [
-			AltIcon(displayName: "RyukIcon", author: "Ryuk", key: nil),
+	var sections: [(title: String, icons: [AltIcon])] = [
+		("RyukSign", [
+			AltIcon(displayName: "RyukSign", author: "Ryuk", key: nil),
+			AltIcon(displayName: "RyukSign White", author: "Ryuk", key: "RyukSignWhite"),
+			AltIcon(displayName: "RyukSign Black", author: "Ryuk", key: "RyukSignBlack"),
+			AltIcon(displayName: "RyukSign V2", author: "Ryuk", key: "RyukSignV2"),
+			AltIcon(displayName: "RyukSign Classic", author: "Ryuk", key: "RyukSignClassic")
+		]),
+		("RyukSign OG", [
+			AltIcon(displayName: "RyukSign OG", author: "Ryuk", key: "RyukSignOG"),
+			AltIcon(displayName: "OG White", author: "Ryuk", key: "RyukSignOGWhite"),
+			AltIcon(displayName: "OG Black", author: "Ryuk", key: "RyukSignOGBlack"),
+			AltIcon(displayName: "OG Teal", author: "Ryuk", key: "RyukSignOGTeal"),
+			AltIcon(displayName: "OG Lavender", author: "Ryuk", key: "RyukSignOGLavender")
+		]),
+		("Feather", [
+			AltIcon(displayName: "Feather", author: "claration", key: "Feather"),
 			AltIcon(displayName: "Feather (macOS)", author: "claration", key: "V2Mac"),
 			AltIcon(displayName: "Feather v1", author: "claration", key: "V1"),
 			AltIcon(displayName: "Feather v1 (macOS)", author: "claration", key: "V1Mac"),
 			AltIcon(displayName: "Feather v0", author: "claration", key: "V0"),
 			AltIcon(displayName: "Feather Donor", author: "claration", key: "Donor")
-		],
-		"Wingio": [
-			AltIcon(displayName: "Feather", author: "Wingio", key: "Wing"),
-		]
+		]),
+		("Wingio", [
+			AltIcon(displayName: "Feather", author: "Wingio", key: "Wing")
+		])
 	]
 
 	// MARK: Body
 	var body: some View {
 		NBList(.localized("App Icon")) {
-			ForEach(sections.keys.sorted(), id: \.self) { section in
-				if let icons = sections[section] {
-					NBSection(section) {
-						ForEach(icons) { icon in
-							_icon(icon: icon)
-						}
+			ForEach(sections, id: \.title) { section in
+				NBSection(section.title) {
+					ForEach(section.icons) { icon in
+						_icon(icon: icon)
 					}
 				}
 			}
-		}
-		.onAppear {
-			currentIcon = UIApplication.shared.alternateIconName
-		}
-		.alert(
-			.localized("Couldn't Change App Icon"),
-			isPresented: Binding(get: { _iconError != nil }, set: { if !$0 { _iconError = nil } })
-		) {
-			Button(.localized("OK"), role: .cancel) {}
-		} message: {
-			Text(_iconError ?? "")
 		}
 	}
 }
@@ -86,12 +86,9 @@ extension AppIconView {
 	) -> some View {
 		Button {
 			UIApplication.shared.setAlternateIconName(icon.key) { error in
-				// The completion queue is unspecified.
 				DispatchQueue.main.async {
-					currentIcon = UIApplication.shared.alternateIconName
-					if let error {
-						_iconError = error.localizedDescription
-					}
+					if let error { Toast.error(error.localizedDescription) }
+					_currentIcon = UIApplication.shared.alternateIconName
 				}
 			}
 		} label: {
@@ -105,7 +102,7 @@ extension AppIconView {
 					linelimit: 0
 				)
 
-				if currentIcon == icon.key {
+				if _currentIcon == icon.key {
 					Image(systemName: "checkmark").bold()
 				}
 			}

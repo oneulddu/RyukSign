@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import CoreData
 import NimbleViews
 import UIKit
 
@@ -18,14 +17,10 @@ struct UpdatesSettingsView: View {
 
 	@State private var _selected: SelfUpdateRelease?
 
-	@FetchRequest(
-		entity: CertificatePair.entity(),
-		sortDescriptors: CertificatePair.sortDescriptors,
-		animation: .snappy
-	) private var _certificates: FetchedResults<CertificatePair>
+	private let _certificates = Storage.shared.getAllCertificates()
 
 	var body: some View {
-		NBList(.localized("Updates")) {
+		NBList(.localized("RyukSign Updates")) {
 			_statusSection
 			_optionsSection
 			if !_manager.ignoredVersions.isEmpty { _ignoredSection }
@@ -33,6 +28,7 @@ struct UpdatesSettingsView: View {
 				NavigationLink(destination: AllVersionsView()) {
 					Label(.localized("All Versions"), systemImage: "square.stack.3d.up")
 				}
+				.settingsAnchor(.localized("All Versions"))
 			}
 		}
 		.sheet(item: $_selected) { release in
@@ -67,7 +63,7 @@ struct UpdatesSettingsView: View {
 						Text(latest.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
 					}
 					Spacer()
-					Button(latest.isInstalled ? .localized("Reinstall") : .localized("Install")) { _selected = latest }
+					Button(_actionTitle(latest)) { _selected = latest }
 						.font(.subheadline.bold())
 				}
 			}
@@ -84,28 +80,35 @@ struct UpdatesSettingsView: View {
 		}
 	}
 
+	private func _actionTitle(_ release: SelfUpdateRelease) -> String {
+		switch release.change {
+		case .update: .localized("Update")
+		case .reinstall: .localized("Reinstall")
+		case .downgrade: .localized("Downgrade")
+		}
+	}
+
 	// MARK: Options
 
 	private var _optionsSection: some View {
 		Group {
 			NBSection(.localized("Options")) {
 				Toggle(.localized("Automatic Update Checks"), isOn: $_autoCheck)
+					.settingsAnchor(.localized("Automatic Update Checks"))
 				PublicationToggle(.updates)
 				Picker(.localized("Install Method"), selection: $_method) {
 					Text(.localized("Server")).tag(0)
 					Text(.localized("IDevice")).tag(1)
 				}
+				.settingsAnchor(.localized("Install Method"))
 				Picker(.localized("Signing Certificate"), selection: $_certUUID) {
 					Text(.localized("Selected Certificate")).tag("")
-					ForEach(_certificates, id: \.uuid) { cert in
-						if let uuid = cert.uuid {
-							Text(_certName(cert)).tag(uuid)
-						}
+					ForEach(_certificates, id: \.self) { cert in
+						Text(_certName(cert)).tag(cert.uuid ?? "")
 					}
 				}
-				.onChange(of: _certUUID) { newValue in
-					Storage.shared.setSelfUpdateCertificate(uuid: newValue.isEmpty ? nil : newValue)
-				}
+				.settingsAnchor(.localized("Signing Certificate"))
+				.onChange(of: _certUUID) { Storage.shared.setSelfUpdateCertificate(uuid: $0) }
 			} footer: {
 				VStack(alignment: .leading, spacing: 6) {
 					Text(_method == 0
@@ -115,17 +118,10 @@ struct UpdatesSettingsView: View {
 				}
 			}
 
-			if _method == 1 {
+			if _method == 1, InstallConnection.current == .localDevVPN || !_manager.hasPairing {
 				Section {
-					Button {
-						UIApplication.open("localdevvpn://enable?scheme=feather")
-					} label: {
-						Label(.localized("Connect to LocalDevVPN"), systemImage: "link")
-					}
-					Button {
-						UIApplication.open("https://apps.apple.com/us/app/localdevvpn/id6755608044")
-					} label: {
-						Label(.localized("Download LocalDevVPN"), systemImage: "arrow.down.app")
+					if InstallConnection.current == .localDevVPN {
+						LocalDevVPNRows()
 					}
 					if !_manager.hasPairing {
 						Label(.localized("IDevice updates need a pairing file. Set it up in Installation settings, or switch to Server."), systemImage: "exclamationmark.triangle.fill")
@@ -133,9 +129,11 @@ struct UpdatesSettingsView: View {
 							.foregroundStyle(.secondary)
 					}
 				} footer: {
-					Text(.localized("IDevice updates need the loopback VPN connected. Enable LocalDevVPN, then update."))
+					if InstallConnection.current == .localDevVPN {
+						Text(.localized("IDevice updates need the loopback VPN connected. Enable LocalDevVPN, then update."))
+					}
 				}
-			} else if !_manager.isServerConfigured {
+			} else if _method == 0, !_manager.isServerConfigured {
 				Section {
 					Label(.localized("The updater server isn't available in this build."), systemImage: "exclamationmark.triangle.fill")
 						.font(.footnote)

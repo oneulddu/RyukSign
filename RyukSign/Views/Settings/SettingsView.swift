@@ -14,10 +14,11 @@ import IDeviceSwift
 
 // MARK: - View
 struct SettingsView: View {
-    @AppStorage(Storage.selectedCertIndexKey) private var _storedSelectedCert: Int = 0
-    @AppStorage(Storage.selectedCertUUIDKey) private var _storedSelectedCertUUID: String = ""
-    @State private var _currentIcon: String? = UIApplication.shared.alternateIconName
+    @AppStorage(Storage.selectedCertUUIDKey) private var _storedSelectedCert: String = ""
+    @ObservedObject private var _tunnel = BuiltInTunnel.shared
     @ObservedObject private var _selfUpdate = SelfUpdateManager.shared
+    @ObservedObject private var _premium = PremiumManager.shared
+    @Environment(\.horizontalSizeClass) private var _sizeClass
 
     // MARK: Fetch
     @FetchRequest(
@@ -27,112 +28,89 @@ struct SettingsView: View {
     ) private var _certificates: FetchedResults<CertificatePair>
 
     private var selectedCertificate: CertificatePair? {
-        if !_storedSelectedCertUUID.isEmpty,
-           let match = _certificates.first(where: { $0.uuid == _storedSelectedCertUUID }) {
-            return match
-        }
-        guard
-            _storedSelectedCert >= 0,
-            _storedSelectedCert < _certificates.count
-        else {
-            return nil
-        }
-        return _certificates[_storedSelectedCert]
+        _certificates.selected(_storedSelectedCert)
     }
 
     private let _donationsUrl = "https://buymeacoffee.com/axryuk"
-    private let _githubUrl = "https://github.com/faroukbmiled/RyukSign"
+    private let _githubUrl = "https://github.com/oneulddu/RyukSign"
+
+    @State private var _search = ""
+    @State private var _route: SettingsRoute? = SettingsRoute(page: .about)
+    @State private var _linkedRoute: SettingsRoute?
+    @ObservedObject private var _navigation = AppNavigationManager.shared
+
+    private var _pageMatches: [SettingsPage] {
+        SettingsPage.allCases.filter { $0.title.localizedCaseInsensitiveContains(_search) }
+    }
+
+    private var _settingMatches: [(page: SettingsPage, title: String)] {
+        SettingsPage.allCases.flatMap { page in
+            page.settings
+                .filter { $0.localizedCaseInsensitiveContains(_search) }
+                .map { (page, $0) }
+        }
+    }
     
     // MARK: Body
     var body: some View {
-        NBNavigationView(.localized("Settings")) {
-            Form {
-				#if !NIGHTLY && !DEBUG
-                SettingsDonationCellView(site: _donationsUrl)
-				#endif
-                
-                _feedback()
-                
-                Section {
-                    NavigationLink(destination: AppearanceView()) {
-                        Label(.localized("Appearance"), systemImage: "paintbrush")
-                    }
-					NavigationLink(destination: AppIconView(currentIcon: $_currentIcon)) {
-						Label(.localized("App Icon"), systemImage: "app.badge")
-					}
-					NavigationLink(destination: TabBarSettingsView()) {
-						Label(.localized("Tab Bar"), systemImage: "squares.below.rectangle")
-					}
-					NavigationLink(destination: SourcesSettingsView()) {
-						Label(.localized("Sources"), systemImage: "globe.desk")
-					}
-					NavigationLink(destination: AppStoreCatalogView()) {
-						Label(.localized("App Store Catalog"), systemImage: "bag")
-					}
-					NavigationLink(destination: DownloadsSettingsView()) {
-						Label(.localized("Downloads"), systemImage: "arrow.down.circle")
-					}
-					NavigationLink(destination: RepositoryAccessView()) {
-						Label("Repository Access", systemImage: "key")
-					}
-					NavigationLink(destination: UpdatesSettingsView()) {
-						HStack {
-							Label(.localized("Updates"), systemImage: "arrow.triangle.2.circlepath")
-							if _selfUpdate.available != nil {
-								Spacer()
-								Circle().fill(Color.accentColor).frame(width: 8, height: 8)
-							}
-						}
-					}
-                }
-                
-                NBSection(.localized("Certificates")) {
-                    if let cert = selectedCertificate {
-                        CertificatesCellView(cert: cert)
-                    } else {
-                        Text(.localized("No Certificate"))
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    }
-                    NavigationLink(destination: CertificatesView()) {
-                        Label(.localized("Certificates"), systemImage: "checkmark.seal")
-                    }
-                } footer: {
-                    Text(.localized("Add and manage certificates used for signing applications."))
-                }
+        _content
+            .onAppear(perform: _openPendingRoute)
+            .onChange(of: _navigation.pendingRoute) { _ in _openPendingRoute() }
+    }
 
-                NBSection(.localized("Signing")) {
-                    NavigationLink(destination: ConfigurationView()) {
-                        Label(.localized("Signing Options"), systemImage: "signature")
-                    }
-                    NavigationLink {
-                        TweakLibraryList().navigationTitle(.localized("Tweaks"))
-                    } label: {
-                        Label(.localized("Tweaks"), systemImage: "wrench.and.screwdriver")
-                    }
-                    NavigationLink(destination: InstallationView()) {
-                        Label(.localized("Installation"), systemImage: "arrow.down.app")
-                    }
-                }
+    private func _openPendingRoute() {
+        guard let pending = _navigation.pendingRoute, let route = pending.settingsRoute else { return }
+        _navigation.finish(pending)
+        // iOS 16 ignores a push while the page is still appearing
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            if _sizeClass == .regular { _route = route } else { _linkedRoute = route }
+        }
+    }
 
-                _files()
-
-                Section {
-                    NavigationLink(destination: StorageView()) {
-                        Label(.localized("Storage"), systemImage: "internaldrive")
-                    }
-                    NavigationLink(destination: LogsHistoryView()) {
-                        Label(.localized("Activity Logs"), systemImage: "text.alignleft")
-                    }
-                    NavigationLink(destination: BackupView()) {
-                        Label(.localized("Backup & Restore"), systemImage: "clock.arrow.circlepath")
-                    }
-                    NavigationLink(destination: ResetView()) {
-                        Label(.localized("Reset"), systemImage: "trash")
-                    }
-                } footer: {
-                    Text(.localized("Check what is using space, back up your setup, or reset the app."))
+    @ViewBuilder
+    private var _content: some View {
+        if _sizeClass == .regular {
+            NavigationSplitView {
+                _list
+                    .navigationTitle(.localized("Settings"))
+                    .navigationSplitViewColumnWidth(min: 300, ideal: 360, max: 420)
+                    .tabPage()
+            } detail: {
+                NavigationStack {
+                    if let route = _route { _destination(route) }
                 }
+                .id(_route)
+            }
+            .onChange(of: _route) { _ in UIApplication.shared.endEditing() }
+        } else {
+            NBNavigationView(.localized("Settings")) {
+                _list
+                    .tabPage()
+                    .navigationDestination(for: SettingsRoute.self, destination: _destination)
+                    .navigationDestination(isPresented: Binding(get: { _linkedRoute != nil }, set: { if !$0 { _linkedRoute = nil } })) {
+                        _linkedRoute.map(_destination)
+                    }
+            }
+        }
+    }
+
+    private var _list: some View {
+        List(selection: _sizeClass == .regular ? $_route : nil) {
+            if _search.isEmpty {
+                _sections()
+            } else {
+                _results()
+            }
+        }
+        .listStyle(.insetGrouped)
+        .searchable(text: $_search, placement: _sizeClass == .regular ? .navigationBarDrawer(displayMode: .always) : .automatic)
+        .overlay {
+            if !_search.isEmpty && _pageMatches.isEmpty && _settingMatches.isEmpty {
+                NBContentUnavailable(
+                    .localized("No Results"),
+                    systemImage: "magnifyingglass",
+                    description: .localized("No settings match your search.")
+                )
             }
         }
     }
@@ -141,9 +119,131 @@ struct SettingsView: View {
 // MARK: - View extension
 extension SettingsView {
     @ViewBuilder
+    private func _sections() -> some View {
+        #if !NIGHTLY && !DEBUG
+        SettingsDonationCellView(site: _donationsUrl)
+        #endif
+
+        _feedback()
+
+        NBSection(.localized("General")) {
+            _link(.appearance)
+            _link(.appIcon)
+            _link(.tabBar)
+            _link(.notifications)
+            _link(.confirmations)
+        }
+
+        NBSection(.localized("Certificates")) {
+            if let cert = selectedCertificate {
+                CertificatesCellView(cert: cert)
+            } else {
+                Text(.localized("No Certificate"))
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+            _link(.certificates)
+        } footer: {
+            Text(.localized("Add and manage certificates used for signing applications."))
+        }
+
+        NBSection(.localized("Signing")) {
+            _link(.signingOptions)
+            _link(.tweaks)
+            _link(.installation)
+        }
+
+        NBSection(.localized("Sources & Updates")) {
+            _link(.sources)
+            _link(.appStoreCatalog)
+            _link(.repositoryAccess)
+            _link(.appUpdates)
+            _link(.downloads)
+            _link(.premium)
+            _link(.selfUpdates)
+        }
+
+        _files()
+
+        NBSection(.localized("Data")) {
+            _link(.storage)
+            _link(.history)
+            _link(.backup)
+            _link(.logs)
+            _link(.reset)
+        }
+    }
+
+    @ViewBuilder
+    private func _results() -> some View {
+        if !_pageMatches.isEmpty {
+            Section {
+                ForEach(_pageMatches, id: \.self) { _link($0) }
+            }
+        }
+        if !_settingMatches.isEmpty {
+            Section {
+                ForEach(Array(_settingMatches.enumerated()), id: \.offset) { _, match in
+                    NavigationLink(value: SettingsRoute(page: match.page, focus: match.title)) {
+                        Label {
+                            NBTitleWithSubtitleView(title: match.title, subtitle: match.page.title)
+                        } icon: {
+                            Image(systemName: match.page.systemImage)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func _destination(_ route: SettingsRoute) -> some View {
+        Group {
+            if let focus = route.focus {
+                SettingsFocusedPage(page: route.page, focus: focus)
+            } else {
+                route.page.destination
+            }
+        }
+        .onAppear { WhatsNew.shared.markSeen(route.page) }
+    }
+
+    private func _link(_ page: SettingsPage) -> some View {
+        NavigationLink(value: SettingsRoute(page: page)) {
+            HStack {
+                Label {
+                    HStack(spacing: 8) {
+                        Text(page.title)
+                        NewTag(page)
+                    }
+                } icon: {
+                    Image(systemName: page.systemImage)
+                }
+                if page == .installation && _tunnel.status == .connected {
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Circle().fill(.green).frame(width: 7, height: 7)
+                        Text(verbatim: "VPN").foregroundStyle(.secondary)
+                    }
+                    .font(.subheadline)
+                    .accessibilityElement()
+                    .accessibilityLabel(String.localized("VPN connected"))
+                }
+                if page == .selfUpdates && _selfUpdate.available != nil {
+                    Spacer()
+                    Circle().fill(Color.accentColor).frame(width: 8, height: 8)
+                } else if page == .premium && _premium.isEndingSoon {
+                    Spacer()
+                    Circle().fill(Color.orange).frame(width: 8, height: 8)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func _feedback() -> some View {
         Section {
-            NavigationLink(destination: AboutView()) {
+            NavigationLink(value: SettingsRoute(page: .about)) {
                 Label {
                     Text(verbatim: .localized("About %@", arguments: Bundle.main.name))
                 } icon: {
@@ -151,7 +251,7 @@ extension SettingsView {
                 }
             }
             
-            Button(.localized("Submit Feedback"), systemImage: "safari") {
+            RowButton(.localized("Submit Feedback"), systemImage: "safari") {
 				let bugAction: UIAlertAction = .init(title: .localized("Bug Report"), style: .default) { _ in
 					UIApplication.open(_makeGitHubIssueURL(url: _githubUrl))
 				}
@@ -166,26 +266,18 @@ extension SettingsView {
 					actions: [bugAction, chooseAction]
 				)
             }
-            Button(.localized("GitHub Repository"), systemImage: "safari") {
+            RowButton(.localized("GitHub Repository"), systemImage: "safari") {
                 UIApplication.open(_githubUrl)
             }
-        } footer: {
-            Text(.localized("If any issues occur within the app please report it via the GitHub repository. When submitting an issue, make sure to submit detailed information."))
         }
     }
     
     @ViewBuilder
     private func _files() -> some View {
         NBSection(.localized("Files")) {
-            NavigationLink(destination: FilesCompressionView()) {
-                Label(.localized("Files & Compression"), systemImage: "archivebox")
-            }
-            NavigationLink(destination: WebManagerView()) {
-                Label(.localized("Web Manager"), systemImage: "externaldrive.badge.wifi")
-            }
-            NavigationLink(destination: RemoteControlSettingsView()) {
-                Label("Remote CLI", systemImage: "terminal")
-            }
+            _link(.filesCompression)
+            _link(.webManager)
+            _link(.remoteControl)
             Menu {
                 Button(.localized("Open Documents"), systemImage: "folder") {
                     UIApplication.open(URL.documentsDirectory.toSharedDocumentsURL()!)
@@ -197,7 +289,7 @@ extension SettingsView {
                     UIApplication.open(FileManager.default.certificates.toSharedDocumentsURL()!)
                 }
             } label: {
-                Label(.localized("Open in Files"), systemImage: "folder")
+                RowLabel(title: .localized("Open in Files"), systemImage: "folder")
             }
         }
     }
@@ -214,11 +306,10 @@ extension SettingsView {
             configurationSection += "  - Server type: `\(serverType)`\n"
             configurationSection += "  - IP Fix: `\(ipFix)`\n"
         case 1: // idevice
-            let pairingPath = HeartbeatManager.pairingFile()
-            let pairingExists = FileManager.default.fileExists(atPath: pairingPath)
-            let pairingStatus = pairingExists ? "`Present`" : "`Not Present`"
+            let pairingStatus = InstallConnection.current.isPaired ? "`Present`" : "`Not Present`"
             configurationSection += "- Install method: `idevice`\n"
             configurationSection += "  - Pairing file: \(pairingStatus)\n"
+            configurationSection += "  - Connection: `\(InstallConnection.current)`\n"
         default:
             configurationSection += "- Install method: `Unknown`\n"
         }

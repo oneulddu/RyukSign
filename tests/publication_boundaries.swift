@@ -225,6 +225,7 @@ final class CertificateAutoImporter {
 	static let shared = CertificateAutoImporter()
 	func importBundledCertificatesIfNeeded() { Storage.shared.populated = true }
 }
+enum InstallService { static var isAvailable = false }
 enum LocalCertificate {
 	static var isTrusted = false, prepared = false
 	static func prepare() throws { prepared = true }

@@ -19,18 +19,14 @@ struct InstallProgressView: View {
 			_appIcon()
 				.grayscale(viewModel.isFailed ? 1 : 0)
 				.scaleEffect(_isPulsing ? 0.85 : 0.81)
-				.animation(
-					viewModel.isFailed ? .smooth : .easeInOut(duration: 1.0).repeatForever(autoreverses: true),
-					value: _isPulsing
-				)
 				.onAppear {
-					_isPulsing = !viewModel.isFailed
+					guard !viewModel.isFailed else { return }
+					withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
+						_isPulsing = true
+					}
 				}
 				.onChange(of: viewModel.isFailed) { failed in
-					if failed { _isPulsing = false }
-				}
-				.onChange(of: viewModel.isFailed) { failed in
-					if failed { _isPulsing = false }
+					if failed { withAnimation(.smooth) { _isPulsing = false } }
 				}
 		}
 	}

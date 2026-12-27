@@ -2,8 +2,6 @@
 //  SourceAppsCoordinator+TableView.swift
 //  RyukSign
 //
-//  Extracted from SourceAppsTableRepresentableView.swift for maintainability.
-//
 
 import SwiftUI
 import AltSourceKit
@@ -35,14 +33,23 @@ extension SourceAppsTableRepresentableView.Coordinator {
             cell.selectionStyle = .default
 
             guard let entry = getEntry(at: indexPath) else {
-                // Return empty cell if entry not found (prevents crashes)
                 cell.contentConfiguration = nil
                 return cell
             }
 
+            let isLast = indexPath.row + 1 == cache.sectionRowCounts[safe: indexPath.section]
             cell.contentConfiguration = UIHostingConfiguration {
                 SourceAppsCellView(source: entry.source, app: entry.app)
+                    .overlay(alignment: .bottom) {
+                        if !isLast {
+                            Color(uiColor: .separator)
+                                .frame(height: 1)
+                                .padding(.leading, 68)
+                                .offset(y: 14)
+                        }
+                    }
             }
+            .margins(.vertical, 14)
 
             return cell
         }
@@ -56,7 +63,7 @@ extension SourceAppsTableRepresentableView.Coordinator {
         }
 
         func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
-            // Grow the render window as the user nears the end. Works for flat and sectioned layouts via the absolute (flattened) row.
+            // Loads more rows near the end, counted across sections
             guard !isGrowingWindow, displayLimit < cache.sortedApps.count else { return }
             let absoluteRow = (cache.sectionCumulative[safe: indexPath.section] ?? 0) + indexPath.row
             guard absoluteRow >= displayLimit - 16 else { return }
@@ -80,21 +87,45 @@ extension SourceAppsTableRepresentableView.Coordinator {
             let headerView = tableView.dequeueReusableHeaderFooterView(withIdentifier: "SectionHeader")
             let title = getSectionTitle(for: section)
             
+            headerView?.configurationUpdateHandler = { header, state in
+                header.backgroundConfiguration = PinnedHeader.background(isPinned: state.isPinned)
+            }
             headerView?.contentConfiguration = UIHostingConfiguration {
                 HStack {
                     Text(verbatim: title)
+                        .font(.headline)
                     Spacer()
                 }
-                .font(.headline)
-                .padding(.vertical, 2)
             }
-            .background(Color(uiColor: .systemBackground))
+            .margins(.vertical, 6)
 
             return headerView
         }
         
+        func updatePinnedTitle(_ title: PinnedTitle, in tableView: UITableView) {
+            let top = tableView.contentOffset.y + tableView.adjustedContentInset.top
+            let sections = Set((tableView.indexPathsForVisibleRows ?? []).map(\.section))
+            let height = sections.lazy.compactMap { tableView.headerView(forSection: $0)?.bounds.height }.first ?? title.state.height
+            // Sections start with padding of their own, the first row is right below the title
+            let starts = sections.map { (section: $0, y: tableView.rectForRow(at: IndexPath(row: 0, section: $0)).minY - height - top) }
+            let pinned = starts.filter { $0.y < 0 }.max { $0.y < $1.y }?.section
+            let next = starts.filter { $0.y >= 0 }.map(\.y).min() ?? .infinity
+
+            let state = PinnedTitle.State(
+                text: pinned.map(getSectionTitle).flatMap { $0.isEmpty ? nil : $0 },
+                height: height,
+                push: max(0, height - next)
+            )
+            // Whatever the bar draws is hidden in the list, in the same frame
+            let show = {
+                if title.state != state { title.state = state }
+                sections.forEach { tableView.headerView(forSection: $0)?.contentView.alpha = $0 == pinned ? 0 : 1 }
+            }
+            tableView.isDragging || tableView.isDecelerating ? show() : DispatchQueue.main.async(execute: show)
+        }
+
         func sectionIndexTitles(for tableView: UITableView) -> [String]? {
-            guard sortOption == .name else { return nil }
+            guard cache.sortOption == .name else { return nil }
             // Only offer letters currently rendered, so an index tap can't hit an unrendered section.
             let sections = visibleWindow().sections
             return sections > 0 ? Array(cache.sectionTitles.prefix(sections)) : nil
@@ -107,60 +138,89 @@ extension SourceAppsTableRepresentableView.Coordinator {
         func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
             guard let entry = getEntry(at: indexPath) else { return nil }
 
-            return UIContextMenuConfiguration(
-                identifier: nil,
-                previewProvider: nil
-            ) { _ in
-                let versionsMenu = UIMenu(
-                    title: .localized("Copy Download URLs"),
-                    image: UIImage(systemName: "list.bullet"),
-                    children: self.contextActions(for: entry.app, with: { version in
-                        UIPasteboard.general.string = (version?.downloadURL ?? entry.app.currentDownloadUrl)?.absoluteString
-                    }, image: UIImage(systemName: "doc.on.clipboard"))
-                )
-
-                let downloadsMenu = UIMenu(
-                    title: .localized("Previous Versions"),
-                    image: UIImage(systemName: "square.and.arrow.down.on.square"),
-                    children: self.contextActions(for: entry.app, with: { version in
-                        DownloadManager.shared.startDownload(for: entry.app, version: version)
-                    }, image: UIImage(systemName: "arrow.down"))
-                )
-
-                var actions: [UIMenuElement] = []
-
-                if let bundleId = entry.app.id {
-                    let appStoreAction = UIAction(
-                        title: .localized("View on App Store"),
-                        image: UIImage(systemName: "bag")
-                    ) { _ in
-                        AppStoreHelper.openAppStore(for: bundleId)
-                    }
-                    actions.append(appStoreAction)
-                }
-
-                actions.append(contentsOf: [downloadsMenu, versionsMenu])
-
-                // Installed apps only.
-                if let bundleId = entry.app.id, AppUpdateChecker.shared.libraryKeys.contains(bundleId) {
-                    let isIgnored = SkippedUpdatesManager.shared.isIgnored(bundleId)
-                    let ignoreAction = UIAction(
-                        title: isIgnored ? .localized("Resume Updates") : .localized("Ignore Updates"),
-                        image: UIImage(systemName: isIgnored ? "bell" : "bell.slash")
-                    ) { _ in
-                        SkippedUpdatesManager.shared.toggle(bundleId)
-                    }
-                    actions.append(ignoreAction)
-                }
-
-                return UIMenu(children: actions)
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                self?.menu(for: entry)
             }
         }
-        
+
         // MARK: - Helper Methods
-        
+
+        func menu(for entry: (source: ASRepository, app: ASRepository.App)) -> UIMenu {
+            let app = entry.app
+            let collections = SourceCollections.shared
+            let sourceID = SourcesViewModel.shared.sourceID(for: entry.source)
+            let versions = SourceAppActions.versions(of: app)
+
+            let isFavorite = collections.isFavorite(app, in: entry.source)
+            var top: [UIMenuElement] = [
+                UIAction(
+                    title: isFavorite ? .localized("Unfavorite") : .localized("Favorite"),
+                    image: UIImage(systemName: isFavorite ? "star.slash" : "star")
+                ) { _ in collections.toggleFavorite(app, in: entry.source) }
+            ]
+            if let copy = SourceAppActions.libraryCopy(of: app) {
+                top.insert(contentsOf: [
+                    UIAction(title: copy.downloadTitle, image: UIImage(systemName: "arrow.down.circle")) { _ in
+                        SourceAppActions.download(app, from: sourceID, version: nil)
+                    },
+                    UIAction(title: .localized("View in Library"), image: UIImage(systemName: "square.grid.2x2")) { _ in
+                        TabSelectionObserver.shared.navigateToLibraryWithHighlight(uuid: copy.uuid)
+                    }
+                ], at: 0)
+            }
+            if let bundleID = app.id {
+                top.append(UIAction(title: .localized("View on App Store"), image: UIImage(systemName: "bag")) { _ in
+                    SourceAppActions.openAppStore(bundleID)
+                })
+            }
+            top.append(UIMenu(
+                title: .localized("Previous Versions"),
+                image: UIImage(systemName: "square.and.arrow.down.on.square"),
+                children: versions.map { version in
+                    UIAction(title: SourceAppActions.title(of: version, in: app), image: UIImage(systemName: "arrow.down")) { _ in
+                        SourceAppActions.download(app, from: sourceID, version: version)
+                    }
+                }
+            ))
+            top.append(UIMenu(
+                title: .localized("Copy Download URLs"),
+                image: UIImage(systemName: "list.bullet"),
+                children: versions.map { version in
+                    UIAction(title: SourceAppActions.title(of: version, in: app), image: UIImage(systemName: "doc.on.clipboard")) { _ in
+                        SourceAppActions.copyURL(app, version: version)
+                    }
+                }
+            ))
+
+            guard let bundleID = app.id else { return UIMenu(children: top) }
+
+            var bottom: [UIMenuElement] = []
+            if collections.isHidden(app, in: entry.source) {
+                bottom.append(UIAction(title: .localized("Unhide"), image: UIImage(systemName: "eye")) { _ in
+                    collections.unhide(app, in: entry.source)
+                })
+            } else {
+                bottom.append(UIMenu(title: .localized("Hide App"), image: UIImage(systemName: "eye.slash"), children: [
+                    UIAction(title: .localized("In This Source"), image: UIImage(systemName: "eye.slash")) { _ in
+                        SourceAppActions.hide(app, in: entry.source)
+                    },
+                    UIAction(title: .localized("In All Sources"), image: UIImage(systemName: "eye.slash.circle")) { _ in
+                        SourceAppActions.hide(app, in: nil)
+                    }
+                ]))
+            }
+            if AppUpdateChecker.shared.libraryKeys.contains(bundleID) {
+                let isIgnored = SkippedUpdatesManager.shared.isIgnored(bundleID)
+                bottom.append(UIAction(
+                    title: isIgnored ? .localized("Resume Updates") : .localized("Ignore Updates"),
+                    image: UIImage(systemName: isIgnored ? "bell" : "bell.slash")
+                ) { _ in SkippedUpdatesManager.shared.toggle(bundleID) })
+            }
+            return UIMenu(children: top + [UIMenu(options: .displayInline, children: bottom)])
+        }
+
         func getEntry(at indexPath: IndexPath) -> (source: ASRepository, app: ASRepository.App)? {
-            switch sortOption {
+            switch cache.sortOption {
             case .default:
                 return sortedApps[safe: indexPath.row]
             case .name:
@@ -173,37 +233,11 @@ extension SourceAppsTableRepresentableView.Coordinator {
         }
         
         func getSectionTitle(for section: Int) -> String {
-            switch sortOption {
+            switch cache.sortOption {
             case .default:
                 return .localized("%lld Apps", arguments: sortedApps.count)
             case .name, .date: 
                 return cache.sectionTitles[safe: section] ?? ""
-            }
-        }
-        
-        func contextActions(
-            for app: ASRepository.App,
-            with action: @escaping (ASRepository.App.Version?) -> Void,
-            image: UIImage?
-        ) -> [UIAction] {
-            if let versions = app.versions, !versions.isEmpty {
-                return versions.map { version in
-                    UIAction(
-                        title: version.version,
-                        image: image
-                    ) { _ in
-                        action(version)
-                    }
-                }
-            } else {
-                return [
-                    UIAction(
-                        title: app.currentVersion ?? "",
-                        image: image
-                    ) { _ in
-                        action(nil)
-                    }
-                ]
             }
         }
 }

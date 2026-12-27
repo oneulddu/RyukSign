@@ -13,7 +13,6 @@ import NimbleExtensions
 
 // MARK: - View
 struct LibraryView: View {
-    @StateObject var downloadManager = DownloadManager.shared
     @ObservedObject private var tabSelection = TabSelectionObserver.shared
     @ObservedObject private var _updateChecker = AppUpdateChecker.shared
     @ObservedObject private var _selfUpdater = SelfUpdateManager.shared
@@ -25,22 +24,22 @@ struct LibraryView: View {
     @State private var _selfUpdateRelease: SelfUpdateRelease?
     @State private var _isCheckingUpdates = false
 
+    @State private var _isHistoryPresenting = false
+    
     @State private var _selectedInfoAppPresenting: AnyApp?
     @State private var _selectedSigningAppPresenting: AnyApp?
     @State private var _isDownloadingPresenting = false
-    @State private var _alertDownloadString: String = "" // for _isDownloadingPresenting
-    @State private var _urlImportError: String?
     
     // MARK: Selection State
     @State private var _selectedAppUUIDs: Set<String> = []
     @State private var _editMode: EditMode = .inactive
-    @State private var _showDeleteConfirmation = false
     @State private var _batchRequest: BatchRequest?
 
     @State private var _searchText = ""
     @State private var _selectedScope: Scope = .all
+    @AppStorage("RyukSign.librarySort") private var _sortRaw = ""
+    @State private var _sizes: [String: Int64] = [:]
 
-    @State private var scrollProxy: ScrollViewProxy?
     
     @Namespace private var _namespace
     
@@ -59,15 +58,15 @@ struct LibraryView: View {
     
     // MARK: Computed Properties
     private var _canReorderApps: Bool {
-        _searchText.isEmpty && _selectedScope != .updates
+        _searchText.isEmpty && _sortRaw.isEmpty && _selectedScope != .updates
     }
 
     private var filteredSignedApps: [Signed] {
-        _signedApps.filter(_matches)
+        _sorted(_signedApps.filter(_matches))
     }
     
     private var filteredImportedApps: [Imported] {
-        _importedApps.filter(_matches)
+        _sorted(_importedApps.filter(_matches))
     }
 
     private func _matches(_ app: AppInfoPresentable) -> Bool {
@@ -89,6 +88,11 @@ struct LibraryView: View {
 
     private var _isSearching: Bool {
         !_searchText.isEmpty
+    }
+
+    private var _showsScopeBar: Bool {
+        guard #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom != .pad else { return false }
+        return _isSearching
     }
 
     // Search and a highlighted app reveal rows without overwriting the saved collapse preference.
@@ -127,6 +131,7 @@ struct LibraryView: View {
     var body: some View {
         NBNavigationView(.localized("Library")) {
             mainContent
+                .tabPage()
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         if _editMode.isEditing {
@@ -156,6 +161,7 @@ struct LibraryView: View {
                                 importMenuActions
                             } label: {
                                 Image(systemName: "plus")
+                                    .accessibilityLabel(String.localized("Add"))
                             }
                         }
                     }
@@ -167,6 +173,16 @@ struct LibraryView: View {
                                     ForEach(Scope.allCases, id: \.displayName) { scope in
                                         Label(scope.displayName, systemImage: scope.systemImage).tag(scope)
                                     }
+                                }
+                                Section {
+                                    Picker(.localized("Sort By"), selection: $_sortRaw) {
+                                        Label(.localized("Manual"), systemImage: "hand.draw").tag("")
+                                        Label(.localized("Updates First"), systemImage: "arrow.down.circle").tag(Self._updatesFirst)
+                                        ForEach(ItemSortOption.allCases) { option in
+                                            Label(option.label, systemImage: option.systemImage).tag(option.rawValue)
+                                        }
+                                    }
+                                    .pickerStyle(.menu)
                                 }
                                 Section {
                                     Toggle(isOn: $_showsUpdates) {
@@ -182,8 +198,14 @@ struct LibraryView: View {
                                     }
                                     .disabled(_isCheckingUpdates)
                                 }
+                                Section {
+                                    Button(.localized("History"), systemImage: "clock") {
+                                        _isHistoryPresenting = true
+                                    }
+                                }
                             } label: {
                                 Image(systemName: "line.3.horizontal.decrease")
+                                    .accessibilityLabel(String.localized("Options"))
                             }
                         }
                     }
@@ -210,6 +232,16 @@ struct LibraryView: View {
                             }
                     }
                 }
+                .sheet(isPresented: $_isHistoryPresenting) {
+                    NavigationStack {
+                        InstallHistoryView()
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button(.localized("Done")) { _isHistoryPresenting = false }
+                                }
+                            }
+                    }
+                }
                 .sheet(item: $_selectedInfoAppPresenting) { app in
                     LibraryInfoView(app: app.base)
                 }
@@ -223,32 +255,14 @@ struct LibraryView: View {
                     SigningView(app: app.base)
                         .compatNavigationTransition(id: app.base.uuid ?? "", ns: _namespace)
                 }
-                .alert(.localized("Import from URL"), isPresented: $_isDownloadingPresenting) {
-                    urlImportAlert
-                }
-                .alert(
-                    .localized("Can't Import from URL"),
-                    isPresented: Binding(get: { _urlImportError != nil }, set: { if !$0 { _urlImportError = nil } })
-                ) {
-                    Button(.localized("OK"), role: .cancel) {}
-                } message: {
-                    Text(_urlImportError ?? "")
-                }
+                .urlImportAlert(isPresented: $_isDownloadingPresenting)
                 .onChange(of: _editMode) { mode in
                     if mode == .inactive {
                         _selectedAppUUIDs.removeAll()
                     }
                 }
-                .alert(
-                    deleteDialogTitle,
-                    isPresented: $_showDeleteConfirmation
-                ) {
-                    Button("Delete", role: .destructive) {
-                        bulkDeleteSelectedApps()
-                    }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("This action cannot be undone.")
+                .task(id: _sort == .sizeLargest ? _signedApps.count + _importedApps.count : -1) {
+                    await _loadSizes()
                 }
         }
     }
@@ -267,7 +281,18 @@ struct LibraryView: View {
                     appsListContent
                 }
             }
-            .searchable(text: $_searchText, placement: .platform())
+            .pinnedSearch(text: $_searchText, prompt: .localized("Search")) {
+                if _showsScopeBar {
+                    Picker(.localized("Show"), selection: $_selectedScope) {
+                        ForEach(Scope.allCases, id: \.displayName) { scope in
+                            Text(scope.displayName).tag(scope)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+                }
+            }
             .compatSearchScopes($_selectedScope) {
                 ForEach(Scope.allCases, id: \.displayName) { scope in
                     Text(scope.displayName).tag(scope)
@@ -278,7 +303,8 @@ struct LibraryView: View {
                 await _checkForUpdates()
             }
             .onAppear {
-                scrollProxy = proxy
+                guard let uuid = tabSelection.highlightedAppUUID else { return }
+                DispatchQueue.main.async { proxy.scrollTo(uuid, anchor: .center) }
             }
             .onChange(of: tabSelection.highlightedAppUUID) { newUUID in
                 if let uuid = newUUID {
@@ -345,7 +371,7 @@ struct LibraryView: View {
             onSelectMore: { _beginSelection(with: app) }
         )
         if !_editMode.isEditing, _showsUpdates || _selectedScope == .updates, let update = _updateChecker.gitHubUpdate(for: app) {
-            Button { downloadManager.startGitHubDownload(update) }
+            Button { DownloadManager.shared.startGitHubDownload(update) }
             label: { Label("Update \(app.name ?? update.asset.name) to \(update.release.tag_name)", image: "GitHubMark") }
         }
     }
@@ -521,7 +547,7 @@ struct LibraryView: View {
     // MARK: Selection Action Bar
     @ViewBuilder
     private var selectionActionBar: some View {
-        let selection = selectedApps()
+        let selection = selectedApps().filter { !AppOffload.shared.contains($0) }
         let canSign = selection.contains { !$0.isSigned }
         let canInstall = !selection.isEmpty && selection.allSatisfy { $0.isSigned }
 
@@ -540,9 +566,10 @@ struct LibraryView: View {
             }
 
             Button(role: .destructive) {
-                _showDeleteConfirmation = true
+                bulkDeleteSelectedApps()
             } label: {
                 Image(systemName: "trash")
+                    .accessibilityLabel(String.localized("Delete"))
                     .font(.body.weight(.medium))
                     .frame(height: 34)
                     .padding(.horizontal, 14)
@@ -583,55 +610,11 @@ struct LibraryView: View {
             Presentation.afterDismiss { _importGitHub = true }
         }
         Button(.localized("Import from Files"), systemImage: "folder") {
-            DocumentPicker.open([.ipa, .tipa], multiple: true, folder: .apps) { urls in
-                for url in urls {
-                    downloadManager.startArchive(from: url, id: "FeatherManualDownload_\(UUID().uuidString)")
-                }
-            }
+            FR.importAppsFromFiles()
         }
         Button(.localized("Import from URL"), systemImage: "globe") {
             Presentation.afterDismiss { _isDownloadingPresenting = true }
         }
-    }
-
-    // MARK: URL Import Alert
-    @ViewBuilder
-    private var urlImportAlert: some View {
-        TextField(.localized("URL"), text: $_alertDownloadString)
-            .textInputAutocapitalization(.never)
-        Button(.localized("Cancel"), role: .cancel) {
-            _alertDownloadString = ""
-        }
-        Button(.localized("OK")) {
-            _importFromURL()
-        }
-    }
-
-    private func _importFromURL() {
-        let text = _alertDownloadString.trimmingCharacters(in: .whitespacesAndNewlines)
-        _alertDownloadString = ""
-        guard let url = SourceURLPolicy.webURL(text) else {
-            let message: String = text.isEmpty
-                ? .localized("Enter a link to an IPA file that starts with https://.")
-                : .localized("“%@” isn't a valid web link. Enter a full link that starts with https://.", arguments: Self._redacted(text))
-            Presentation.afterDismiss { _urlImportError = message }
-            return
-        }
-        _ = downloadManager.startDownload(
-            from: url,
-            id: "FeatherManualDownload_\(UUID().uuidString)"
-        )
-    }
-
-    /// Error text never repeats credentials: userinfo, query and fragment are dropped.
-    private static func _redacted(_ text: String) -> String {
-        var value = text.prefix { $0 != "?" && $0 != "#" }
-        let authorityStart = value.range(of: "://")?.upperBound ?? value.startIndex
-        let authorityEnd = value[authorityStart...].firstIndex(of: "/") ?? value.endIndex
-        if let at = value[authorityStart..<authorityEnd].lastIndex(of: "@") {
-            value.removeSubrange(authorityStart...at)
-        }
-        return String(value)
     }
 }
 
@@ -660,12 +643,13 @@ extension LibraryView {
     }
 
     private func _startBatch(_ mode: BatchJobRunner.Mode) {
-        let apps = selectedApps()
+        let apps = selectedApps().filter { !AppOffload.shared.contains($0) }
         guard !apps.isEmpty else { return }
 
-        _batchRequest = BatchRequest(apps: apps, mode: mode)
-        _selectedAppUUIDs.removeAll()
-        _editMode = .inactive
+        Confirmation.start(mode, apps) {
+            _batchRequest = BatchRequest(apps: apps, mode: mode)
+            _endSelection()
+        }
     }
 }
 
@@ -697,10 +681,10 @@ extension LibraryView {
 // MARK: - Extension: Bulk Delete
 extension LibraryView {
     private func bulkDeleteSelectedApps() {
-        for app in selectedApps() {
-            Storage.shared.deleteApp(for: app)
-        }
+        Confirmation.delete(selectedApps(), isBulk: true, then: _endSelection)
+    }
 
+    private func _endSelection() {
         _selectedAppUUIDs.removeAll()
         _editMode = .inactive
     }
@@ -834,6 +818,47 @@ private final class UpdatePassObserver {
 
 // MARK: - Extension: View (Sort)
 extension LibraryView {
+    private struct SortableApp<T: AppInfoPresentable>: SortableItem {
+        let app: T
+        let sortSize: Int64
+        var sortName: String { app.name ?? "" }
+        var sortDate: Date { app.date ?? .distantPast }
+    }
+
+    private static let _updatesFirst = "updatesFirst"
+
+    private var _sort: ItemSortOption? {
+        ItemSortOption(rawValue: _sortRaw)
+    }
+
+    private func _sorted<T: AppInfoPresentable>(_ apps: [T]) -> [T] {
+        if _sortRaw == Self._updatesFirst {
+            let updatable = apps.filter { _update(for: $0) != nil }
+            return updatable + apps.filter { _update(for: $0) == nil }
+        }
+        guard let sort = _sort else { return apps }
+        return apps
+            .map { SortableApp(app: $0, sortSize: $0.uuid.flatMap { _sizes[$0] } ?? 0) }
+            .sorted(by: sort.comparator())
+            .map(\.app)
+    }
+
+    private func _loadSizes() async {
+        guard _sort == .sizeLargest else { return }
+
+        let apps: [AppInfoPresentable] = Array(_signedApps) + Array(_importedApps)
+        let missing = apps.compactMap { app -> (String, URL)? in
+            guard let uuid = app.uuid, _sizes[uuid] == nil, let dir = Storage.shared.getUuidDirectory(for: app) else { return nil }
+            return (uuid, dir)
+        }
+        guard !missing.isEmpty else { return }
+
+        let sizes = await Task.detached(priority: .userInitiated) {
+            missing.reduce(into: [String: Int64]()) { $0[$1.0] = FileManager.default.allocatedSize(at: $1.1) }
+        }.value
+        _sizes.merge(sizes) { $1 }
+    }
+
     enum Scope: CaseIterable {
         case all
         case signed

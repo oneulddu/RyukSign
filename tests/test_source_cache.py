@@ -12,6 +12,7 @@ from test_source_updates import declaration, production, repository, network_sou
 
 
 STUBS = r'''
+enum UserAgentSettings { static func value(forSource source:String?) -> String? { nil } }
 struct FixtureRegistry: PremiumRegistryStorage {
  let url = Fixture.root.appendingPathComponent("device-registry")
  static var rejectWrites = false
@@ -164,7 +165,9 @@ final class FetchLog {
  func debug(_ message: String) {}
  var errors: [String] { lock.withLock { messages } }
 }
-extension String { static func localized(_ string: String) -> String { string } }
+extension String {
+ static func localized(_ value: String, arguments: CVarArg...) -> String { String(format: value, arguments: arguments) }
+}
 '''
 
 CHECKS = r'''
@@ -746,7 +749,7 @@ def test_source_cache(mutate=False, cached_settlement=False, epoch_mutation=Fals
     fetch = fetch.replace("let configuration = URLSessionConfiguration.default","let configuration = URLSessionConfiguration.default\nconfiguration.protocolClasses = [CatalogWire.self]")
     backup = production("RyukSign/Backend/Observable/BackupManager.swift")
     backup = production("RyukSign/Backend/Storage/SourceClassification.swift") + "\nenum BackupPolicy {\n"+backup[backup.index("private static let _settingPrefixes"):backup.index("func availableComponents(")]+"\n"+declaration(backup,"static func safeSettings(")+"\n"+declaration(backup,"static func exportableSources(")+"\n}"
-    origin = declaration(production("RyukSign/Backend/Storage/AppOrigins.swift"),"struct AppOrigin:")
+    origin = declaration(production("RyukSign/Utilities/ImportVerification.swift"),"struct ImportExpectation:") + "\n" + declaration(production("RyukSign/Backend/Storage/AppOrigins.swift"),"struct AppOrigin:")
     activation = declaration(production("RyukSign/Utilities/FR.swift"), "static func fetchRepositories(")
     helpers = production("RyukSign/Extensions/FileManager+documents.swift")
     start = helpers.index("\tfunc allocatedSize(")

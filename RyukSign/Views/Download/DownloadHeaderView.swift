@@ -92,6 +92,7 @@ struct MinimizedDownloadHeader: View {
                 }
             } label: {
                 Image(systemName: "chevron.down")
+                    .accessibilityLabel(String.localized("Hide Details"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -152,6 +153,8 @@ struct CollapsedDownloadHeader: View {
                         .font(.system(size: 10, weight: .semibold))
                 }
             }
+            .contentShape(Circle())
+            .onTapGesture { DownloadsNavigator.shared.open() }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(downloads.count == 1 ? downloads[0].fileName : .localized("%lld items", arguments: downloads.count))
@@ -175,6 +178,7 @@ struct CollapsedDownloadHeader: View {
                     }
                 } label: {
                     Image(systemName: "chevron.up.circle.fill")
+                        .accessibilityLabel(String.localized("Hide Details"))
                         .font(.title3)
                         .foregroundStyle(.secondary)
                 }
@@ -187,6 +191,7 @@ struct CollapsedDownloadHeader: View {
                     }
                 } label: {
                     Image(systemName: "chevron.down.circle.fill")
+                        .accessibilityLabel(String.localized("Show Details"))
                         .font(.title3)
                         .foregroundStyle(.secondary)
                 }
@@ -241,9 +246,7 @@ struct ExpandedDownloadHeader: View {
 		VStack(spacing: 0) {
 			VStack(spacing: 12) {
 				HStack {
-					Text(downloads.count == 1 ? "Download" : "Downloads (\(downloads.count))")
-						.font(.caption.weight(.semibold))
-						.foregroundColor(.secondary)
+					DownloadsPageLink(title: downloads.count == 1 ? .localized("Downloads") : .localized("Downloads (%lld)", arguments: downloads.count))
 
 					Spacer()
 
@@ -255,6 +258,7 @@ struct ExpandedDownloadHeader: View {
 						}
 					} label: {
 						Image(systemName: isPaused ? "play.circle.fill" : "pause.circle.fill")
+							.accessibilityLabel(String.localized(isPaused ? "Resume" : "Pause"))
 							.font(.title3)
 							.foregroundStyle(isPaused ? .green : .orange)
 					}
@@ -265,6 +269,7 @@ struct ExpandedDownloadHeader: View {
 						savedState = .collapsed
 					} label: {
 						Image(systemName: "chevron.up.circle.fill")
+							.accessibilityLabel(String.localized("Hide Details"))
 							.font(.title3)
 							.foregroundStyle(.secondary)
 					}

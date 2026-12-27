@@ -1,7 +1,7 @@
 import Foundation
 import UIKit
 import NimbleExtensions
-import ZsignC
+import Security
 import X509
 
 struct AppCompatibilityError: LocalizedError {
@@ -93,6 +93,31 @@ enum AppCompatibility {
 			}
 		}
 
+		private func certificateData(at file: URL) -> Data? {
+			guard let data = try? Data(contentsOf: file) else { return nil }
+			var options: [String: Any] = [kSecImportExportPassphrase as String: password]
+			if #available(iOS 18, macOS 15, *) {
+				options[kSecImportToMemoryOnly as String] = true
+			}
+			var items: CFArray?
+			let status = SecPKCS12Import(data as CFData, options as CFDictionary, &items)
+			// Security rejects some AES-wrapped identities and empty PKCS#12 passphrases.
+			if status == errSecDecode || (status == errSecAuthFailed && password.isEmpty) {
+				guard let der = RSIdentityLeafDER(data, password),
+					  let certificate = SecCertificateCreateWithData(nil, der as CFData),
+					  SecCertificateCopyKey(certificate) != nil else { return nil }
+				return SecCertificateCopyData(certificate) as Data
+			}
+			guard status == errSecSuccess,
+				  let entry = (items as? [[String: Any]])?.first,
+				  let identity = entry[kSecImportItemIdentity as String],
+				  CFGetTypeID(identity as CFTypeRef) == SecIdentityGetTypeID() else { return nil }
+			var certificate: SecCertificate?
+			guard SecIdentityCopyCertificate(identity as! SecIdentity, &certificate) == errSecSuccess,
+				  let certificate else { return nil }
+			return SecCertificateCopyData(certificate) as Data
+		}
+
 		func issues(at now: Date) -> [Issue] {
 			let name = nickname ?? .localized("This certificate")
 			let (key, profile) = files()
@@ -101,10 +126,10 @@ enum AppCompatibility {
 			case .missing: issues.append(.missingIdentity)
 			case .unusable: issues.append(.unusableIdentity)
 			case .regular(let file):
-				if let der = p12_certificate(file.path, password), !der.isEmpty,
+				if let der = certificateData(at: file),
 				   let leaf = try? X509.Certificate(derEncoded: Array(der)) {
 					if now < leaf.notValidBefore { issues.append(.identityNotYetValid(name)) }
-					if now >= leaf.notValidAfter { issues.append(.certificateExpired(name)) }
+					if !(now < leaf.notValidAfter) { issues.append(.certificateExpired(name)) }
 				} else {
 					issues.append(.unusableIdentity)
 				}
@@ -115,7 +140,7 @@ enum AppCompatibility {
 			case .regular(let file):
 				if let profile = CertificateReader.decode(SigningProfile.self, from: file),
 				   profile.TeamIdentifier.first?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-					if now >= profile.ExpirationDate { issues.append(.profileExpired(name)) }
+					if !(now < profile.ExpirationDate) { issues.append(.profileExpired(name)) }
 					if deviceIsListed(in: profile) == false { issues.append(.deviceNotInProfile(name)) }
 				} else {
 					issues.append(.invalidProfile)

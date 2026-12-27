@@ -78,10 +78,17 @@ struct BackgroundTaskManager {
     func start() {}
     func stop() {}
 }
+enum EscapeScanGate { enum Review { case ask, hold } }
+final class InstallHistory {
+    enum Event { case signed }
+    static let shared = InstallHistory()
+    func record(_ app: Signed, _ event: Event) {}
+}
 class SigningHandler {
     static var started = 0
     let mode: Options.SigningOption
-    init(app: AppInfoPresentable, options: Options, replaceOlderEligible: Bool) { Self.started += 1; mode = options.signingOption }
+    init(app: AppInfoPresentable, options: Options, escapeReview: EscapeScanGate.Review) { Self.started += 1; mode = options.signingOption }
+    func commitDurableOutput(_ signed: Signed) {}
     var appCertificate: CertificatePair?, appIcon: UIImage?
     var signedApp: Signed? { Signed() }
     func copy() async throws {}
@@ -185,14 +192,15 @@ func check(_ condition: Bool, _ failure: String) {
         }
         check(await blocked(.default, nil) == [.missingCertificate], "missing certificate not blocked")
         let name = "Example Cert"
-        check(p12_certificate(work.appendingPathComponent("unsupported.p12").path, "scope-b")?.isEmpty == false,
-              "unsupported X.509 fixture must have an extractable leaf")
         let cases: [(CertificatePair, [AppCompatibility.Issue])] = [
             (.init(fixture: "no-directory"), [.missingIdentity, .missingProfile]),
             (.init(fixture: "file-not-directory"), [.unusableIdentity, .invalidProfile]),
             (.init(fixture: "unreadable-directory"), [.unusableIdentity, .invalidProfile]),
             (.init(fixture: "no-key"), [.missingIdentity]), (.init(fixture: "no-profile"), [.missingProfile]),
             (.init(fixture: "corrupt.p12"), [.unusableIdentity]), (.init(password: "incorrect"), [.unusableIdentity]),
+            (.init(fixture: "modern.p12", password: "incorrect"), [.unusableIdentity]),
+            (.init(fixture: "modern-cert-only.p12"), [.unusableIdentity]),
+            (.init(fixture: "valid", password: nil), [.unusableIdentity]),
             (.init(fixture: "cert-only.p12"), [.unusableIdentity]), (.init(fixture: "unsupported.p12"), [.unusableIdentity]),
             (.init(fixture: "unreadable.p12"), [.unusableIdentity]), (.init(fixture: "directory.p12"), [.unusableIdentity]),
             (.init(fixture: "expired.p12"), [.certificateExpired(name)]), (.init(fixture: "future.p12"), [.identityNotYetValid(name)]),
@@ -206,7 +214,7 @@ func check(_ condition: Bool, _ failure: String) {
         }
         for pair in [CertificatePair(expiration: .distantPast), .init(fixture: "empty-password.p12", password: nil),
                      .init(fixture: "legacy.p12"), .init(fixture: "modern.p12")] {
-            guard case .success = await sign(.default, pair) else { check(false, "valid disk credentials refused"); return }
+            guard case .success = await sign(.default, pair) else { check(false, "valid disk credentials refused: \(pair.fixture)"); return }
         }
         for file in ["enterprise", "listed"] {
             let issues = await AppCompatibility.issues(for: app, certificate: .init(fixture: file), options: Options())
@@ -272,9 +280,13 @@ with tempfile.TemporaryDirectory(prefix='ryuksign-inspection-') as temporary:
         openssl('pkcs12', '-export', '-in', 'valid.pem', '-inkey', 'key.pem', '-out', name + '.p12',
                 '-passout', 'pass:' + password, '-certpbe', cipher, '-keypbe', cipher)
     openssl('pkcs12', '-export', '-in', 'valid.pem', '-nokeys', '-out', 'cert-only.p12', '-passout', 'pass:scope-b')
+    openssl('pkcs12', '-export', '-in', 'valid.pem', '-nokeys', '-out', 'modern-cert-only.p12',
+            '-passout', 'pass:scope-b', '-certpbe', 'AES-256-CBC')
     openssl('ecparam', '-name', 'secp256k1', '-genkey', '-out', 'ec.key')
     openssl('req', '-new', '-x509', '-key', 'ec.key', '-out', 'ec.pem', '-subj', '/CN=Unsupported curve')
     openssl('pkcs12', '-export', '-inkey', 'ec.key', '-in', 'ec.pem', '-out', 'unsupported.p12', '-passout', 'pass:scope-b')
+    openssl('pkcs12', '-in', 'unsupported.p12', '-passin', 'pass:scope-b', '-clcerts', '-nokeys', '-out', 'unsupported-leaf.pem')
+    assert b'BEGIN CERTIFICATE' in (work / 'unsupported-leaf.pem').read_bytes()
     (work / 'corrupt.p12').write_bytes(b'not a pkcs12')
     shutil.copy(work / 'valid.p12', work / 'unreadable.p12')
     (work / 'unreadable.p12').chmod(0)
@@ -388,10 +400,10 @@ with tempfile.TemporaryDirectory(prefix='ryuksign-inspection-') as temporary:
 import PackageDescription
 let package = Package(name: "InspectionCheck", platforms: [.macOS("15.0")],
     dependencies: [''' + ', '.join('.package(path: ' + json.dumps(str(p)) + ')' for p in
-                                  [root / 'Zsign', root / 'ZIPFoundation', checkouts / 'OpenSSL', checkouts / 'swift-certificates']) + '''],
+                                  [root / 'ZIPFoundation', checkouts / 'OpenSSL', checkouts / 'swift-certificates']) + '''],
     targets: [
         .target(name: "CMachOUtils", dependencies: [.product(name: "OpenSSL", package: "OpenSSL")], cSettings: [.unsafeFlags(["-fmodules", "-fobjc-arc"])]),
-        .executableTarget(name: "Check", dependencies: ["CMachOUtils", .product(name: "zsignc", package: "Zsign"), .product(name: "ZIPFoundation", package: "ZIPFoundation"), .product(name: "X509", package: "swift-certificates")])
+        .executableTarget(name: "Check", dependencies: ["CMachOUtils", .product(name: "ZIPFoundation", package: "ZIPFoundation"), .product(name: "X509", package: "swift-certificates")])
     ])
 ''')
     subprocess.run(['xcrun', '--sdk', 'macosx', 'swift', 'run', '--quiet', '--package-path', work, 'Check', work],

@@ -40,6 +40,7 @@ final class LibraryPolicy {
     enum Scope { case all, signed, imported, updates }
     var _selectedScope = Scope.all
     var _searchText = ""
+    var _sortRaw = ""
 ''' + declaration(library, "    private var _canReorderApps:") + r'''
     var canReorder: Bool { _canReorderApps }
 }
@@ -59,10 +60,12 @@ final class NavigationPolicy {
     var _activeIndividualSource: Source?
     var _navigationSource: Source?
     var _shouldNavigateToAllRepos = false
+    func _homeShows(_ navigation: AppNavigationManager.PendingAppNavigation) -> Bool { false }
+    func _openAllRepositories() { _shouldNavigateToAllRepos = true }
     func appExistsInRepository(appId: String, repository: Repository) -> Bool {
         repository.appIDs.contains(appId)
     }
-''' + declaration(sources, "\tprivate func handlePendingNavigation(") + r'''
+''' + declaration(sources, "\tprivate func handlePendingNavigation(").replace("DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {", "DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in") + r'''
     func navigate(_ request: AppNavigationManager.PendingAppNavigation?) {
         handlePendingNavigation(request)
     }
@@ -95,6 +98,9 @@ final class HeaderPolicy {
         library._selectedScope = .updates
         require(!library.canReorder, "Updates filter must not reorder hidden apps")
         library._selectedScope = .all
+        library._sortRaw = "name"
+        require(!library.canReorder, "Sorted sections must not rewrite manual order")
+        library._sortRaw = ""
         library._searchText = "one app"
         require(!library.canReorder, "Search results must not reorder hidden apps")
 

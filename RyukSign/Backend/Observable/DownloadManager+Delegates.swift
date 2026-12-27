@@ -8,7 +8,6 @@ import Combine
 import UIKit
 import UserNotifications
 import BackgroundTasks
-import ActivityKit
 import NimbleJSON
 
 // MARK: - URLSessionDownloadDelegate
@@ -44,7 +43,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 	}
 	
 	func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-		guard let download = getDownloadTask(by: downloadTask) else { return }
+		guard let download = getDownloadTask(by: downloadTask) ?? adopt(downloadTask) else { return }
 		download.lifecycle.lock()
 		defer { download.lifecycle.unlock() }
 		guard download.task === downloadTask, !download.isPaused, !download.isCancelled else { return }
@@ -61,6 +60,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 				startTransfer(download)
 				return
 			}
+			record(download, outcome: .failed, error: RepositoryError.http(http.statusCode))
 			showUIErrorMessage(for: download, error: RepositoryError.http(http.statusCode) as NSError)
 			cancelDownload(download)
 			return
@@ -101,12 +101,13 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		} catch is CancellationError {
 			return
 		} catch {
+			record(download, outcome: .failed, error: error)
 			closeResumeData(for: download)
 			if isAppInBackground {
-				sendCompletionNotification(for: download, status: "❌ Download failed")
+				sendCompletionNotification(for: download, status: .localized("Download failed"), alert: .problem)
 			}
 			
-			download.isActive = false
+			cancelDownload(download)
 		}
 	}
 	
@@ -201,6 +202,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		}
 
 		// Non-resumable server/connection failures — cancel the download.
+		record(download, outcome: .failed, error: error)
 		download.task = nil
 		closeResumeData(for: download)
 		if nsError.code == NSURLErrorCannotFindHost ||
@@ -211,7 +213,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		   nsError.code == NSURLErrorFileDoesNotExist ||
 		   nsError.code == NSURLErrorNoPermissionsToReadFile {
 			if isAppInBackground {
-				sendCompletionNotification(for: download, status: "❌ Download failed - cannot connect to server")
+				sendCompletionNotification(for: download, status: .localized("Download failed - cannot connect to server"), alert: .problem)
 			} else {
 				showUIErrorMessage(for: download, error: nsError)
 			}
@@ -244,7 +246,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 
 		// Any other non-recoverable error — drop the download.
 		if isAppInBackground {
-			sendCompletionNotification(for: download, status: "❌ Download failed")
+			sendCompletionNotification(for: download, status: .localized("Download failed"), alert: .problem)
 		} else {
 			showUIErrorMessage(for: download, error: nsError)
 		}
@@ -285,8 +287,8 @@ extension DownloadManager: URLSessionDownloadDelegate {
 
 	func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
 		DispatchQueue.main.async {
-			self.backgroundCompletionHandler?()
-			self.backgroundCompletionHandler = nil
+			self.hasDeliveredBackgroundEvents = true
+			self.finishBackgroundEvents()
 		}
 	}
 }

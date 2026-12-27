@@ -50,8 +50,10 @@ struct SourceAppsView: View {
 
     @AppStorage(SortOption.rawValueKey) private var _sortOptionRawValue: String = SortOption.date.rawValue
     @AppStorage(sortAscendingKey) private var _sortAscending: Bool = true
-    @AppStorage("Feather.sourcesTabShowAllReposDirectly") private var _showsAllReposDirectly = false
     @AppStorage("Feather.sourcesShowUpdatesAsTab") private var _sourcesShowUpdatesAsTab: Bool = false
+    @AppStorage(SourceTabBarView.pinsKey) private var _pinsTabs = false
+    @State private var _pinnedTitle = PinnedTitle()
+    @AppStorage("RyukSign.showHiddenApps") private var _showsHiddenApps = false
 
     @State private var _sortOption: SortOption = .default
     @State private var _selectedRoute: SourceAppRoute?
@@ -74,9 +76,12 @@ struct SourceAppsView: View {
     
     @ObservedObject var appNavigationManager = AppNavigationManager.shared
     @ObservedObject private var updateChecker = AppUpdateChecker.shared
+    @ObservedObject private var _collections = SourceCollections.shared
 
     private var _navigationTitle: String {
-        if object.count == 1 {
+        if let title {
+            title
+        } else if object.count == 1 {
             object[0].name ?? .localized("Unknown")
         } else {
             .localized("%lld Sources", arguments: object.count)
@@ -88,25 +93,25 @@ struct SourceAppsView: View {
     @State private var _sources: [ASRepository]?
     // Bumped only on a real repository reload — lets the table detect a data change in O(1) instead of deep-comparing [ASRepository].
     @State private var _sourcesVersion: Int = 0
+    @State private var _loadGeneration = 0
     var onRefresh: (() async -> Void)?
     var isSourcesRoot = false
+    var title: String?
+    var favoritesOnly = false
     
-    /// True once a non-empty list is loaded — gates the search bar above skeleton/empty.
-    private var _hasLoadedContent: Bool {
-        if let sources = _sources, !sources.isEmpty { return true }
-        return false
-    }
-
     private var _updates: [AppUpdate] {
-        updateChecker.updates(in: Set(object.compactMap(\.identifier)))
+        favoritesOnly ? [] : updateChecker.updates(in: Set(object.compactMap(\.identifier)))
     }
 
     private var _searchedUpdates: [AppUpdate] {
         _searchText.isEmpty ? _updates : _updates.filter { $0.name.localizedCaseInsensitiveContains(_searchText) }
     }
 
-    private var _showsTabBar: Bool {
-        _sourcesShowUpdatesAsTab && !_updates.isEmpty
+    private var _listTabs: SourceTabBarView? { _pinsTabs ? nil : _tabs }
+
+    private var _tabs: SourceTabBarView? {
+        guard _sourcesShowUpdatesAsTab, !_updates.isEmpty else { return nil }
+        return SourceTabBarView(selectedTab: _selectedTab, updateCount: _updates.count) { _selectedTab = $0 }
     }
 
     private var _showsUpdates: Bool {
@@ -117,13 +122,23 @@ struct SourceAppsView: View {
     var body: some View {
         ZStack {
             if let sources = _sources, !sources.isEmpty {
-                tableView(for: sources)
-                    .ignoresSafeArea(.container, edges: _showsTabBar ? .bottom : [.top, .bottom])
+                GeometryReader { proxy in
+                    tableView(for: sources, insets: proxy.safeAreaInsets)
+                        .ignoresSafeArea(edges: .vertical)
+                }
                     .background(Color(.systemBackground))
+            } else if favoritesOnly && _sources != nil && !isLoading && viewModel.isFinished {
+                NBContentUnavailable(
+                    .localized("No Favorite Apps"),
+                    systemImage: "star",
+                    description: .localized("Hold an app and choose Favorite to pin it here.")
+                )
             } else if _sources == nil || isLoading || !viewModel.isFinished {
                 // Loading or a load in flight — show skeleton, never the empty/error
                 // state, so the mid-load window can't flash "Couldn't load apps".
-                NBSkeletonList()
+                // Without a scroll view a pushed page draws under its search bar
+                ScrollView { NBSkeletonList() }
+                    .scrollDisabled(true)
                     .padding(.top, 16)
             } else {
                 // Load finished and genuinely empty (e.g. premium auth rejected) — actionable empty state, not an infinite spinner.
@@ -132,7 +147,7 @@ struct SourceAppsView: View {
 
             // Overlay keeps table state across switches.
             if _showsUpdates {
-                SourceUpdatesView(updates: _searchedUpdates, sort: _sortOption, ascending: _sortAscending) { update in
+                SourceUpdatesView(tabs: _listTabs, updates: _searchedUpdates, sort: _sortOption, ascending: _sortAscending) { update in
                     _updateRoute = UpdateRoute(key: update.id, sourceIDs: Set(object.compactMap(\.identifier)))
                 } onOpen: { candidate in
                     _selectedRoute = SourceAppRoute(source: candidate.repository, app: candidate.app)
@@ -142,16 +157,13 @@ struct SourceAppsView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: _showsUpdates)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if _showsTabBar {
-                SourceTabBarView(selectedTab: _selectedTab, updateCount: _updates.count) { _selectedTab = $0 }
-            }
+        .pinnedSearch(text: $_searchText, prompt: .localized("Search"), hasLargeTitle: false) {
+            if _pinsTabs { _tabs }
+            if PinnedHeader.isInBar, !_showsUpdates { PinnedTitleView(title: _pinnedTitle) }
         }
         .navigationTitle(_navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .legacyOpaqueNavigationBar()
-        // Attach the search bar only once a real list exists, else it floats above skeleton/empty.
-        .if(_hasLoadedContent) { $0.searchable(text: $_searchText, placement: .platform()) }
         .refreshable {
             if let refreshCallback = onRefresh {
                 await refreshCallback()
@@ -167,6 +179,7 @@ struct SourceAppsView: View {
                     _viewMenu
                 } label: {
                     Image(systemName: "line.3.horizontal.decrease")
+                        .accessibilityLabel(String.localized("Options"))
                 }
             }
         }
@@ -176,12 +189,21 @@ struct SourceAppsView: View {
         .onChange(of: appNavigationManager.pendingAppNavigation, perform: handlePendingNavigation)
         .onChange(of: _sources, perform: handleSourcesChange)
         .onChange(of: _uiReadyForNavigation, perform: handleUIReadyChange)
+        .onChange(of: _collections.hiddenApps) { _ in _load() }
+        .onChange(of: _showsHiddenApps) { _ in _load() }
+        .onChange(of: object.compactMap(\.identifier)) { _ in _load() }
+        .onChange(of: _collections.favoriteApps) { _ in
+            if favoritesOnly { _load() }
+        }
         .onChange(of: _updates.isEmpty) { isEmpty in
             if isEmpty {
                 showUpdatesOnly = false
                 _selectedTab = .all
+            } else {
+                _openPendingUpdates()
             }
         }
+        .onChange(of: appNavigationManager.pendingRoute) { _ in _openPendingUpdates() }
         .onReceive(TabSelectionObserver.shared.$sourcesRetapped.dropFirst()) { _ in
             if _selectedTab != .all {
                 _selectedTab = .all
@@ -212,10 +234,14 @@ struct SourceAppsView: View {
                     Label(.localized("Updates Only"), systemImage: "arrow.down.circle")
                 }
             }
-            if isSourcesRoot {
-                Toggle(isOn: $_showsAllReposDirectly) {
-                    Label(.localized("Show All Repos by Default"), systemImage: "square.stack")
+            if !_collections.hiddenApps.isEmpty {
+                Toggle(isOn: $_showsHiddenApps) {
+                    Label(.localized("Show Hidden Apps"), systemImage: "eye")
                 }
+            }
+            if isSourcesRoot {
+                SourcesHomePicker(isInMenu: true)
+                    .pickerStyle(.menu)
             }
         }
     }
@@ -223,10 +249,14 @@ struct SourceAppsView: View {
     // MARK: - View Builders
     
     @ViewBuilder
-    private func tableView(for sources: [ASRepository]) -> some View {
+    private func tableView(for sources: [ASRepository], insets: EdgeInsets) -> some View {
         SourceAppsTableRepresentableView(
+            tabs: _listTabs,
+            pinnedTitle: _pinnedTitle,
             sources: sources,
             sourcesVersion: _sourcesVersion,
+            insets: UIEdgeInsets(top: insets.top, left: 0, bottom: insets.bottom, right: 0),
+            isCovered: _showsUpdates,
             searchText: $_searchText,
             sortOption: $_sortOption,
             sortAscending: $_sortAscending,
@@ -287,11 +317,31 @@ struct SourceAppsView: View {
         }
         _sortOption = SortOption(rawValue: _sortOptionRawValue) ?? .default
         _ = _openPendingDetail()
+        _openPendingUpdates()
+    }
+
+    private func _openPendingUpdates() {
+        let showsEverything = title == nil && (object.count > 1 || viewModel.sources.count <= 1)
+        guard appNavigationManager.pendingRoute == .updates, showsEverything else { return }
+        guard !_updates.isEmpty else { return _finishWithoutUpdates() }
+        appNavigationManager.finish(.updates)
+        _selectedRoute = nil
+        _updateRoute = nil
+        if _sourcesShowUpdatesAsTab { _selectedTab = .updates } else { showUpdatesOnly = true }
     }
     
+    private func _finishWithoutUpdates() {
+        guard viewModel.isFinished, !viewModel.sources.isEmpty else { return }
+        Task {
+            await updateChecker.recompute()
+            _updates.isEmpty ? appNavigationManager.finish(.updates) : _openPendingUpdates()
+        }
+    }
+
     private func handleViewModelFinished(_ isFinished: Bool) {
         if isFinished {
             _load()
+            _openPendingUpdates()
         }
     }
     
@@ -427,8 +477,17 @@ struct SourceAppsView: View {
         isLoading = true
         _uiReadyForNavigation = false
 
+        let repositories = object.compactMap { viewModel.sources[$0] }
+        let hidden = _showsHiddenApps ? [] : _collections.hiddenApps
+        let favorites = favoritesOnly ? _collections.favoriteApps : nil
+        _loadGeneration += 1
+        let generation = _loadGeneration
+
         Task { @MainActor in
-            let loadedSources = object.compactMap { viewModel.sources[$0] }
+            let loadedSources = await Task.detached(priority: .userInitiated) {
+                SourceCollections.visible(repositories, hidden: hidden, favorites: favorites)
+            }.value
+            guard generation == _loadGeneration else { return }
             Logger.misc.info("SourceAppsView _load: \(loadedSources.count, privacy: .public)/\(object.count, privacy: .public) repositories available")
             _sources = loadedSources
             _sourcesVersion += 1

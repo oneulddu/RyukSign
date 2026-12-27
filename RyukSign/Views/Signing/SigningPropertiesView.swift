@@ -22,6 +22,7 @@ struct SigningPropertiesView: View {
 	var title: String
 	var initialValue: String
 	@Binding var bindingValue: String?
+	var originalValue: String? = nil
 	var suggestion: String? = nil
 	var identitiesOf: AppInfoPresentable? = nil
 
@@ -43,6 +44,17 @@ struct SigningPropertiesView: View {
 					Text(verbatim: .localized("Use %@ from your selected provisioning profile.", arguments: suggestion))
 				}
 			}
+			if let copy = _copyIdentifier, copy != text {
+				Section {
+					Button {
+						text = copy
+					} label: {
+						Label(.localized("Make a Separate Copy"), systemImage: "plus.square.on.square")
+					}
+				} footer: {
+					Text(.localized("Installs next to the original."))
+				}
+			}
 			if _identities.contains(where: { $0.identifier != identitiesOf?.identifier }) {
 				Section {
 					ForEach(_identities) { identity in
@@ -57,6 +69,16 @@ struct SigningPropertiesView: View {
 		}
 		.dismissableKeyboard()
 		.toolbar {
+			if let originalValue, !originalValue.isEmpty {
+				NBToolbarButton(
+					.localized("Reset"),
+					systemImage: "arrow.uturn.backward",
+					placement: .topBarTrailing,
+					isDisabled: text == originalValue
+				) {
+					text = originalValue
+				}
+			}
 			NBToolbarButton(
 				.localized("Save"),
 				style: .text,
@@ -75,6 +97,12 @@ struct SigningPropertiesView: View {
 		}
 	}
 
+	private var _copyIdentifier: String? {
+		guard let base = identitiesOf?.identifier, !base.isEmpty else { return nil }
+		let taken = Set(_identities.map(\.identifier))
+		return (2...99).lazy.map { "\(base).copy\($0)" }.first { !taken.contains($0) }
+	}
+
 	private func _identityRow(_ identity: AppIdentity) -> some View {
 		let details = [
 			identity.isInstalled ? String.localized("Installed") : nil,
@@ -91,12 +119,12 @@ struct SigningPropertiesView: View {
 				VStack(alignment: .leading, spacing: 2) {
 					Text(identity.identifier)
 						.font(.subheadline)
-						.foregroundStyle(.primary)
+						.foregroundStyle(Color.primary)
 						.lineLimit(1)
 						.truncationMode(.middle)
 					Text(details.compactMap { $0 }.joined(separator: " • "))
 						.font(.caption)
-						.foregroundStyle(.secondary)
+						.foregroundStyle(Color.secondary)
 						.lineLimit(1)
 				}
 				Spacer(minLength: 8)

@@ -10,8 +10,7 @@ import SwiftUI
 import NimbleExtensions
 import IDeviceSwift
 
-/// Every install and export runs through here. One sheet at a time keeps the OTA server from
-/// starting twice and lets a job survive a dismissed sheet.
+/// One sheet at a time, or the OTA server starts twice
 @MainActor
 final class InstallQueue: ObservableObject {
 	static let shared = InstallQueue()
@@ -19,12 +18,21 @@ final class InstallQueue: ObservableObject {
 	@Published private(set) var apps: [AnyApp] = []
 	@Published private(set) var index = 0
 	@Published private(set) var installer: AppInstaller?
-	@Published private(set) var isFinished = false
+	@Published private(set) var isFinished = false {
+		didSet { if isFinished { _end() } }
+	}
 	@Published var isSheetPresented = false
 
 	private var _failures: [(name: String, error: Error)] = []
+	private var _hasInstalled = false
+	private var _promptTimeout: Task<Void, Never>?
+	private let _keepAlive = BackgroundTaskManager(
+		taskName: "InstallQueue",
+		expirationTitle: .localized("Installation continuing"),
+		expirationBody: .localized("The installation will continue when you reopen the app")
+	)
 
-	// An advance that lands while backgrounded can't start the next install until we're back.
+	// An ignored prompt gives up in the background, coming back starts it again
 	private init() {
 		NotificationCenter.default.addObserver(
 			forName: UIApplication.didBecomeActiveNotification,
@@ -44,31 +52,53 @@ final class InstallQueue: ObservableObject {
 		if isFinished { clear() }
 	}
 
-	func enqueue(_ app: AppInfoPresentable, exporting: Bool = false) {
+	@discardableResult
+	func enqueue(_ app: AppInfoPresentable, exporting: Bool = false) -> Bool {
+		guard !AppOffload.shared.contains(app) else {
+			Toast.error(OffloadedError().localizedDescription)
+			return false
+		}
 		let entry = AnyApp(base: app, archive: exporting)
-		guard !apps.contains(where: { $0.id == entry.id }) else { return }
-
 		if isFinished { _reset() }
+		guard !apps.dropFirst(index).contains(where: { $0.id == entry.id }) else { return false }
+
 		apps.append(entry)
+		JobActivity.shared.extendInstall(remaining: apps.count - index)
 
 		InstallQueueWindow.shared.ensure()
 		isSheetPresented = true
 		activate()
+		return true
 	}
 
-	/// Never starts in the background since an OTA install needs its prompt on screen.
 	func activate() {
-		guard
-			installer == nil,
-			let current,
-			UIApplication.shared.applicationState != .background
-		else {
-			return
-		}
+		guard installer == nil, let current, UIApplication.shared.applicationState != .background else { return }
+		_keepAlive.start()
+		_watchPrompt()
 
 		let installer = AppInstaller(app: current.base, isSharing: current.archive)
 		self.installer = installer
-		installer.start { [weak self] result in self?._handle(result) }
+		installer.start(remaining: apps.count - index) { [weak self] result in self?._handle(result) }
+	}
+
+	/// Nobody may be there to answer, and waiting keeps the phone awake
+	private func _watchPrompt() {
+		_promptTimeout?.cancel()
+		_promptTimeout = Task {
+			repeat {
+				try? await Task.sleep(for: .seconds(600))
+				guard !Task.isCancelled else { return }
+			} while UIApplication.shared.applicationState != .background || !(installer?.isAwaitingPrompt ?? false)
+			installer?.stop()
+			installer = nil
+			_end()
+		}
+	}
+
+	private func _end() {
+		_promptTimeout?.cancel()
+		_keepAlive.stop()
+		JobActivity.shared.finish(.installing, _hasInstalled && _failures.isEmpty ? .done : .failed)
 	}
 
 	func clear() {
@@ -94,6 +124,7 @@ final class InstallQueue: ObservableObject {
 				UIActivityViewController.show(activityItems: [package])
 			}
 		case .success:
+			_hasInstalled = true
 			if let app = installer?.app { InstallCleanup.stage(app) }
 			_advanceAfterResult()
 		case .failure(let error):
@@ -183,7 +214,9 @@ final class InstallQueue: ObservableObject {
 		apps.removeAll()
 		index = 0
 		isFinished = false
+		_end()
 		_failures.removeAll()
+		_hasInstalled = false
 
 		InstallCleanup.flush()
 	}

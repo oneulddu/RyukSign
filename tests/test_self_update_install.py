@@ -1,5 +1,6 @@
 """Exercise the signing client's successful HTTP reply path without contacting a server."""
 from pathlib import Path
+from test_source_updates import declaration
 import subprocess
 import tempfile
 
@@ -63,8 +64,82 @@ for invalid in [
 print("Self-update install link validation passed")
 '''
 
+flow = source[source.index("private var _flow:"):source.index("private let now:")]
+flow += source[source.index("@MainActor\n\tfunc beginUpdate("):source.index("/// IDeviceSwift errors")]
+transfer = declaration(source, "private func download(from url:").replace("URLSession.shared", "session")
+program += declaration(source, "enum SelfUpdatePhase:") + r'''
+final class Wire: URLProtocol {
+    static let requests = AsyncStream<Wire>.makeStream()
+    static let cancellations = AsyncStream<String>.makeStream()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { Self.requests.continuation.yield(self) }
+    override func stopLoading() { Self.cancellations.continuation.yield(request.url!.lastPathComponent) }
+    func finish() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Length":"5"])!
+        client!.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didLoad: Data("retry".utf8))
+        client!.urlProtocolDidFinishLoading(self)
+    }
+}
+struct SelfUpdateRelease { let version: String }
+struct CertificatePair { let nickname: String? = "fixture" }
+struct Storage {
+    static let shared = Self()
+    struct Provision { let Name: String? }
+    func getProvisionFileDecoded(for certificate: CertificatePair) -> Provision? { nil }
+}
+enum FileLogger { static func log(_ text:String, category:String) {}; static func error(_ text:String, category:String) {} }
+enum Toast { static func error(_ text:String) { fail(text) } }
+struct Logger { static let misc = Self(); func error(_ text:String) {} }
+struct BackgroundTaskManager {
+    let taskName: String, expirationTitle: String, expirationBody: String
+    func start() {}; func stop() {}
+}
+@MainActor final class Updater {
+    enum Method { case server, idevice }
+    let method = Method.idevice, canSelfInstall = true
+    var phase = SelfUpdatePhase.idle, installProgress = 0
+    let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Wire.self]
+        return URLSession(configuration: config)
+    }()
+    func resolvedCertificate() -> CertificatePair? { CertificatePair() }
+    static func describe(_ error: Error) -> String { error.localizedDescription }
+    func installViaServer(release: SelfUpdateRelease, certificate: CertificatePair) async throws -> Bool { fatalError() }
+    var installed: [Data] = []
+    func installViaIDevice(release: SelfUpdateRelease, certificate: CertificatePair) async throws {
+        phase = .downloading(0)
+        let file = try await download(from: URL(string: "https://fixture.invalid/" + release.version)!)
+        defer { try? FileManager.default.removeItem(at: file) }
+        installed.append(try Data(contentsOf: file))
+    }
+    var running: Task<Void,Never> { _flow! }
+''' + flow + "\n" + transfer + r'''
+}
+let updater = Updater()
+updater.setShown(true)
+var requests = Wire.requests.stream.makeAsyncIterator()
+var cancellations = Wire.cancellations.stream.makeAsyncIterator()
+updater.beginUpdate(to: .init(version:"first"))
+let cancelled = updater.running
+_ = await requests.next()
+updater.endFlow()
+updater.beginUpdate(to: .init(version:"second"))
+let retry = await requests.next()!
+guard await cancellations.next() == "first" else { fail("Wrong transfer cancelled") }
+await cancelled.value
+guard case .downloading = updater.phase else { fail("Cancelled run replaced retry progress") }
+retry.finish()
+await updater.running.value
+guard updater.phase == .done && updater.installed == [Data("retry".utf8)] else { fail("Retry did not complete independently") }
+updater.session.invalidateAndCancel()
+print("Self-update cancelled the active download and isolated immediate retry")
+'''
+
 with tempfile.TemporaryDirectory() as temp:
     main = Path(temp) / "main.swift"
     main.write_text(program)
     subprocess.run(["swiftc", str(main), "-o", str(main.with_suffix(""))], check=True)
-    subprocess.run([str(main.with_suffix(""))], check=True)
+    subprocess.run([str(main.with_suffix(""))], check=True, timeout=20)

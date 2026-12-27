@@ -11,6 +11,15 @@ import Security
 import NimbleJSON
 
 enum RyukSignAPI {
+	static let shopURL = URL(string: "https://ryuksign.com")!
+	static let findKeyURL = URL(string: "https://dashboard.ryuksign.com/key")!
+	static let manageURL = URL(string: "https://dashboard.ryuksign.com/premium")!
+
+	static func normalizedKey(_ raw: String) -> String? {
+		let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+		return key.range(of: #"^RYK-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$"#, options: .regularExpression) != nil ? key : nil
+	}
+
 	// MARK: - Contact
 
 	static let telegramUsername = "@axryuk"
@@ -34,6 +43,11 @@ enum RyukSignAPI {
 		}
 
 		let urls: [Item]?
+		let expiresAt: Int?
+		enum CodingKeys: String, CodingKey {
+			case urls
+			case expiresAt = "expires_at"
+		}
 	}
 
 	struct ErrorResponse: Decodable {

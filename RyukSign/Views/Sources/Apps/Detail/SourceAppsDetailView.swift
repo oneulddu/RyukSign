@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import Combine
 import AltSourceKit
 import NimbleViews
 import NukeUI
@@ -15,18 +14,19 @@ import NukeUI
 struct SourceAppsDetailView: View {
 	@ObservedObject var downloadManager = DownloadManager.shared
 	@ObservedObject private var appNavigationManager = AppNavigationManager.shared
+	@ObservedObject private var _collections = SourceCollections.shared
     @Environment(\.dismiss) private var dismiss
-	@State private var _downloadProgress: Double = 0
-	@State var cancellable: AnyCancellable? // Combine
 	@State private var _isScreenshotPreviewPresented: Bool = false
 	@State private var _selectedScreenshotIndex: Int = 0
 	
 	var currentDownload: Download? {
-		downloadManager.getDownload(by: app.currentUniqueId)
+		downloadManager.download(of: app)
 	}
 	
 	var source: ASRepository
 	var app: ASRepository.App
+	/// Picks this app instead of downloading it
+	var choice: SourceChoice? = nil
 	
     var body: some View {
 		ScrollView {
@@ -60,8 +60,14 @@ struct SourceAppsDetailView: View {
 						Spacer()
 
 						HStack(spacing: 8) {
-							DownloadButtonView(app: app)
-								.layoutPriority(1)
+							Group {
+								if let choice {
+									SelectSourceButton(choice: choice)
+								} else {
+									DownloadButtonView(app: app, source: source)
+								}
+							}
+							.layoutPriority(1)
 
 							if let bundleId = app.id {
 								Button {
@@ -114,7 +120,7 @@ struct SourceAppsDetailView: View {
 						)
                         if let versions = app.versions {
                             NavigationLink(
-                                destination: VersionHistoryView(app: app, versions: versions)
+                                destination: VersionHistoryView(app: app, source: source, versions: versions)
                                     .navigationTitle(.localized("Version History"))
                                     .navigationBarTitleDisplayMode(.large)
                             ) {
@@ -252,6 +258,14 @@ struct SourceAppsDetailView: View {
 		.shouldSetInset()
 		.toolbar {
 			NBToolbarButton(
+				_collections.isFavorite(app, in: source) ? .localized("Unfavorite") : .localized("Favorite"),
+				systemImage: _collections.isFavorite(app, in: source) ? "star.fill" : "star",
+				placement: .topBarTrailing
+			) {
+				_collections.toggleFavorite(app, in: source)
+			}
+			NBToolbarButton(
+				.localized("Share"),
 				systemImage: "square.and.arrow.up",
 				placement: .topBarTrailing
 			) {

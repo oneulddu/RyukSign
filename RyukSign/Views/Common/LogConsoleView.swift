@@ -62,8 +62,7 @@ extension LogConsoleView {
 			textView.refreshControl?.endRefreshing()
 
 			guard
-				entries.count != _shown.count
-					|| entries.first?.id != _shown.first?.id
+				!entries.elementsEqual(_shown, by: { $0.id == $1.id })
 					|| showCategory != _showCategory
 					|| style != _style
 			else { return }
@@ -166,7 +165,7 @@ extension LogConsoleView {
 			let block = NSMutableAttributedString()
 			let hasMeta = entry.kind != .detail
 
-			// Spacing before an entry lives on its date line, not after the prior one - keeps detail runs tight without lookahead.
+			// The date line carries the spacing, so detail runs stay tight
 			if hasMeta, let date = entry.date {
 				let dateParagraph = NSMutableParagraphStyle()
 				dateParagraph.paragraphSpacingBefore = 10

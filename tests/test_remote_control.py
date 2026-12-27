@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+from test_source_updates import declaration
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKOUTS = Path(tempfile.gettempdir()) / 'ryuksign-packaging-build/SourcePackages/checkouts'
@@ -206,7 +207,11 @@ def exercise(binary, local_ip):
             assert http('GET', 'sources', 200, read)['sources'] == []
             http('POST', f'apps/{app}/install', 409, admin)
             http('POST', f'apps/{modified}/install', 409, admin)
+            ui('offload on')
+            http('POST', f'apps/{signed_app}/install', 409, admin)
+            ui('offload off')
             http('POST', f'apps/{signed_app}/install', 202, admin)
+            http('POST', f'apps/{signed_app}/install', 409, admin)
             http('DELETE', 'apps/' + signed_app, 200, admin)
             http('POST', f'apps/{signed_app}/install', 404, admin)
             assert ui('effects')['operations'][-3:] == ['source:' + url, 'gate:default:' + cert, 'install:' + signed_app]
@@ -297,6 +302,8 @@ def main():
         for path in [*SERVER.glob('RemoteControl*.swift'), ROOT / 'RyukSign/Backend/GitHub/SourceURLPolicy.swift',
                      ROOT / 'tests/remote_control_fixture.swift']:
             shutil.copy(path, src)
+        queue = (ROOT / 'RyukSign/Backend/Observable/InstallQueue.swift').read_text()
+        (src / 'Queue.swift').write_text('import Foundation\nextension InstallQueue {\n' + declaration(queue, 'func enqueue(') + '\n}')
         nio = json.dumps(str((args.checkouts / 'swift-nio').resolve()))
         (package / 'Package.swift').write_text(f'''// swift-tools-version:5.9
 import PackageDescription

@@ -9,7 +9,7 @@ import Foundation
 
 // MARK: - Extension: Per-app resolution
 extension Options {
-	/// Must run per app; sharing one result would sign every app with the same bundle identifier.
+	/// Has to run per app, a shared result would sign every app with the same bundle identifier
 	func resolved(for app: AppInfoPresentable) -> Options {
 		var options = self
 
@@ -49,6 +49,19 @@ extension Options {
 		options.appIdentifier = nil
 		options.appVersion = nil
 		options.tweakInjections = nil
+		return options
+	}
+
+	mutating func copyIdentity(from other: Options) {
+		appName = other.appName
+		appVersion = other.appVersion
+		appIdentifier = other.appIdentifier
+	}
+
+	// Keeps identity so one preset can't give every app the same bundle ID.
+	func applyingShared(_ preset: SigningPreset) -> Options {
+		var options = preset.options
+		options.copyIdentity(from: self)
 		return options
 	}
 

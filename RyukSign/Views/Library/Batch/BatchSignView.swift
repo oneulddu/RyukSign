@@ -17,7 +17,8 @@ struct BatchSignView: View {
 	@State private var _icons: [String: UIImage] = [:]
 	/// Resolving walks each app bundle, so it happens once instead of on every render.
 	@State private var _autoInject: [String: [TweakInjectionSpec]] = [:]
-	@State private var _selectedCertificate: Int
+	@State private var _selectedCertificate: String
+	@State private var _isAddingCertificate = false
 	@State private var _resignsSigned = false
 	@State private var _runner: BatchJobRunner?
 
@@ -34,7 +35,7 @@ struct BatchSignView: View {
 	init(apps: [AppInfoPresentable], mode: BatchJobRunner.Mode) {
 		self.apps = apps
 		self.mode = mode
-		__selectedCertificate = State(initialValue: Storage.shared.selectedCertificateIndex())
+		__selectedCertificate = State(initialValue: UserDefaults.standard.string(forKey: Storage.selectedCertUUIDKey) ?? "")
 
 		if mode == .install {
 			__runner = State(initialValue: BatchJobRunner(
@@ -47,8 +48,7 @@ struct BatchSignView: View {
 	}
 
 	private func _selectedCert() -> CertificatePair? {
-		guard _certificates.indices.contains(_selectedCertificate) else { return nil }
-		return _certificates[_selectedCertificate]
+		_certificates.selected(_selectedCertificate)
 	}
 
 	// MARK: Body
@@ -70,20 +70,26 @@ struct BatchSignView: View {
 						.listRowSeparator(.hidden)
 				}
 
-				if _needsCertificate {
-					NBSection(.localized("Signing")) {
-						if let cert = _selectedCert() {
-							NavigationLink {
-								CertificatesView(selectedCert: $_selectedCertificate)
-							} label: {
-								CertificatesCellView(cert: cert)
-							}
-						} else {
-							Text(.localized("No Certificate"))
-								.font(.footnote)
-								.foregroundColor(.disabled())
+				NBSection(.localized("Signing")) {
+					if let cert = _selectedCert() {
+						NavigationLink {
+							CertificatesView(selectedCert: $_selectedCertificate)
+						} label: {
+							CertificatesCellView(cert: cert)
+						}
+					} else {
+						Button {
+							_isAddingCertificate = true
+						} label: {
+							Label(.localized("Add Certificate"), systemImage: "plus.circle")
 						}
 					}
+				}
+				.sheet(isPresented: $_isAddingCertificate, onDismiss: {
+					if let uuid = _certificates.first?.uuid { _selectedCertificate = uuid }
+				}) {
+					CertificatesAddView()
+						.presentationDetents([.medium])
 				}
 
 				NBSection(.localized("Advanced")) {
@@ -146,6 +152,12 @@ struct BatchSignView: View {
 			}
 			.toolbar {
 				NBToolbarButton(role: .cancel)
+				ToolbarItem(placement: .topBarTrailing) {
+					SigningPresetsMenu(options: _options) { preset in
+						_options = _options.applyingShared(preset)
+						_overrides = _overrides.mapValues { $0.applyingShared(preset) }
+					}
+				}
 			}
 			.task {
 				guard _autoInject.isEmpty else { return }
@@ -166,13 +178,12 @@ struct BatchSignView: View {
 			_appLabel(for: app)
 		} else {
 			NavigationLink {
-				let certificate = _usesCertificate(for: app) ? _selectedCert() : nil
 				BatchAppOptionsView(
 					app: app,
-					identifierSuggestion: certificate.flatMap(_provisioningIdentifier),
+					identifierSuggestion: Storage.shared.provisionIdentifier(for: _selectedCert(), app: app.identifier),
 					options: _binding(for: app),
 					appIcon: _icon(for: app),
-					certificate: certificate,
+					certificate: _selectedCert(),
 					onReset: { _reset(app) }
 				)
 			} label: {
@@ -259,14 +270,6 @@ struct BatchSignView: View {
 		_skipsSigning ? apps.filter { !$0.isSigned } : apps
 	}
 
-	private var _needsCertificate: Bool {
-		mode.signs && _appsToSign.contains(where: _usesCertificate(for:))
-	}
-
-	private func _usesCertificate(for app: AppInfoPresentable) -> Bool {
-		(app.uuid.flatMap { _overrides[$0]?.signingOption } ?? _options.signingOption) == .default
-	}
-
 	private func _isPassthrough(_ app: AppInfoPresentable) -> Bool {
 		_skipsSigning && app.isSigned
 	}
@@ -287,19 +290,6 @@ struct BatchSignView: View {
 		var options = _options
 		options.tweakInjections = _autoInject[uuid]
 		return options.resolved(for: app)
-	}
-
-	private func _provisioningIdentifier(_ cert: CertificatePair) -> String? {
-		guard
-			let decoded = Storage.shared.getProvisionFileDecoded(for: cert),
-			let appId = decoded.Entitlements?["application-identifier"]?.value as? String
-		else {
-			return nil
-		}
-
-		let bundleId = appId.drop { $0 != "." }.dropFirst()
-		guard !bundleId.isEmpty, !bundleId.contains("*") else { return nil }
-		return String(bundleId)
 	}
 
 	private func _injectionCount(_ options: Options) -> Int {
@@ -386,6 +376,19 @@ struct BatchSignView: View {
 	}
 
 	private func _start() {
+		guard
+			_appsToSign.isEmpty || _selectedCert() != nil || _options.signingOption != .default
+		else {
+			UIAlertController.showAlertWithCancel(
+				title: .localized("No Certificate"),
+				message: .localized("Import a certificate to start signing."),
+				actions: [UIAlertAction(title: .localized("Add Certificate"), style: .default) { _ in
+					_isAddingCertificate = true
+				}]
+			)
+			return
+		}
+
 		NBHaptic.tap()
 		_runner = BatchJobRunner(
 			apps: apps,
@@ -393,7 +396,7 @@ struct BatchSignView: View {
 			options: _options,
 			overrides: _overrides,
 			icons: _icons,
-			certificate: _needsCertificate ? _selectedCert() : nil,
+			certificate: _selectedCert(),
 			resignsSigned: !_skipsSigning
 		)
 	}

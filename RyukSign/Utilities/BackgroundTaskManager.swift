@@ -10,10 +10,10 @@ import UIKit
 import AVFoundation
 import UserNotifications
 
-// Callable from any thread; all state is touched on main only.
+// Callable from any thread, state is only touched on main
 final class BackgroundTaskManager {
 
-	// AVAudioSession is process-wide; refcount it so one manager stopping can't cut audio for the rest.
+	// The audio session is shared, counted so one manager stopping doesn't cut the others off
 	private static let _sessionLock = NSLock()
 	private static var _sessionUsers = 0
 
@@ -39,8 +39,8 @@ final class BackgroundTaskManager {
 
 	init(
 		taskName: String,
-		expirationTitle: String = "Task continuing",
-		expirationBody: String = "The task will continue when you reopen the app"
+		expirationTitle: String = .localized("Task continuing"),
+		expirationBody: String = .localized("The task will continue when you reopen the app")
 	) {
 		self.taskName = taskName
 		self.expirationNotificationTitle = expirationTitle

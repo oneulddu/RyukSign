@@ -2,8 +2,6 @@
 //  DownloadControlIntent.swift
 //  RyukSign
 //
-//  App Intents for Live Activity download controls
-//
 
 import Foundation
 import AppIntents
@@ -27,7 +25,7 @@ struct ResumeDownloadsIntent: LiveActivityIntent {
     func perform() async throws -> some IntentResult {
         // Relies on BackgroundTaskManager's silent-audio keep-alive to run in the background.
         await MainActor.run {
-            DownloadManager.shared.resumeAllDownloads()
+            DownloadManager.shared.resumeFromLiveActivity()
         }
         return .result()
     }

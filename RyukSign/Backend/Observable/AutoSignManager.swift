@@ -28,31 +28,32 @@ final class AutoSignManager {
 	}
 
 	/// One app at a time. Signing is memory heavy and `SigningLog` is a single shared console.
-	func sign(_ app: AppInfoPresentable, installs: Bool) async -> Result<Signed, Error> {
-		let job = enqueue(app, installs: installs, isCancelled: { false })
+	func sign(_ app: AppInfoPresentable, installs: Bool, deletesOriginal: Bool = true, skipsEscapeScan: Bool = false) async -> Result<Signed, Error> {
+		let job = enqueue(app, installs: installs, deletesOriginal: deletesOriginal, skipsEscapeScan: skipsEscapeScan, isCancelled: { false })
 		return await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
 	}
 
-	func enqueue(_ app: AppInfoPresentable, installs: Bool, isCancelled: @escaping @MainActor () -> Bool) -> Task<Result<Signed, Error>, Never> {
+	func enqueue(_ app: AppInfoPresentable, installs: Bool, deletesOriginal: Bool = true, skipsEscapeScan: Bool = false, isCancelled: @escaping @MainActor () -> Bool) -> Task<Result<Signed, Error>, Never> {
 		let previous = _tail
 		let job = Task { () -> Result<Signed, Error> in
 			await previous.value
 			guard !Task.isCancelled, !isCancelled() else { return .failure(CancellationError()) }
-			return await Self._perform(app, installs: installs, isCancelled: isCancelled)
+			return await Self._perform(app, installs: installs, deletesOriginal: deletesOriginal, skipsEscapeScan: skipsEscapeScan, isCancelled: isCancelled)
 		}
 
 		_tail = Task { _ = await job.value }
 		return job
 	}
 
-	private static func _perform(_ app: AppInfoPresentable, installs: Bool, isCancelled: @escaping @MainActor () -> Bool) async -> Result<Signed, Error> {
-		let options = Options.batchBase.resolved(for: app)
+	private static func _perform(_ app: AppInfoPresentable, installs: Bool, deletesOriginal: Bool, skipsEscapeScan: Bool, isCancelled: @escaping @MainActor () -> Bool) async -> Result<Signed, Error> {
+		var options = Options.batchBase.resolved(for: app)
+		if skipsEscapeScan { options.escapeScan = false }
 		let certificate = options.signingOption == .default ? _certificate() : nil
 
 		return await FR.signPackageFile(app, using: options, icon: nil, certificate: certificate,
-										replacesScratchInput: true, isCancelled: isCancelled) { signed in
+										replacesScratchInput: deletesOriginal, escapeReview: .hold, isCancelled: isCancelled) { signed in
 			// The unsigned copy only existed to feed the signer.
-			Storage.shared.deleteApp(for: app)
+			if deletesOriginal { Storage.shared.deleteApp(for: app) }
 			if installs {
 				InstallQueue.shared.enqueue(signed)
 			}
@@ -65,7 +66,7 @@ final class AutoSignManager {
 }
 
 extension AutoSignManager {
-	enum Action: String, CaseIterable {
+	enum Action: String, CaseIterable, Codable {
 		case keep, sign, install
 
 		static var current: Self {

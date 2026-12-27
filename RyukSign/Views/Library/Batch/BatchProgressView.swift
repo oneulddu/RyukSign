@@ -14,6 +14,7 @@ struct BatchProgressView: View {
 	@Environment(\.dismiss) var dismiss
 	@ObservedObject var runner: BatchJobRunner
 	@State private var _expanded: Set<BatchItem.ID> = []
+	@State private var _reviewing: BatchItem?
 
 	// MARK: Body
 	var body: some View {
@@ -28,6 +29,12 @@ struct BatchProgressView: View {
 				Section {
 					ForEach(runner.items) { item in
 						_row(for: item)
+					}
+				} footer: {
+					if runner.held > 0 {
+						Text(verbatim: runner.isFinished
+							? .localized("Held apps contain code that can be used for sandbox escapes. Tap one to review it.")
+							: .localized("Held apps contain code that can be used for sandbox escapes. Review them when the batch is done."))
 					}
 				}
 			}
@@ -44,6 +51,15 @@ struct BatchProgressView: View {
 			}
 		}
 		.task { await runner.run() }
+		.sheet(item: $_reviewing) { item in
+			if let report = item.escapeReport {
+				NavigationStack {
+					EscapeScanView(model: EscapeScanModel(report: report), title: item.app.name ?? "") { sign in
+						if sign { runner.signAnyway(item.id) }
+					}
+				}
+			}
+		}
 	}
 
 	private var _title: String {
@@ -59,21 +75,20 @@ struct BatchProgressView: View {
 	@ViewBuilder
 	private var _summary: some View {
 		VStack(spacing: 12) {
-			ZStack {
-				Circle()
-					.stroke(Color(.tertiarySystemFill), lineWidth: 8)
-
-				Circle()
-					.trim(from: 0, to: _fraction)
-					.stroke(_accent, style: StrokeStyle(lineWidth: 8, lineCap: .round))
-					.rotationEffect(.degrees(-90))
-					.animation(.smooth, value: _fraction)
-
-				Image(systemName: _summaryIcon)
-					.font(.system(size: 26, weight: .medium))
-					.foregroundStyle(_accent)
+			ProgressIcon(progress: _fraction, isWaiting: !runner.isFinished, tint: _accent) {
+				if !runner.isFinished, runner.items.indices.contains(runner.currentIndex) {
+					FRAppIconView(app: runner.items[runner.currentIndex].installable, size: 84)
+						.id(runner.currentIndex)
+						.transition(.opacity)
+				} else {
+					Image(systemName: _summaryIcon)
+						.font(.system(size: 34, weight: .semibold))
+						.foregroundStyle(_accent)
+						.transition(.scale(scale: 0.6).combined(with: .opacity))
+				}
 			}
-			.frame(width: 84, height: 84)
+			.animation(.smooth, value: runner.currentIndex)
+			.animation(.smooth, value: runner.isFinished)
 			.padding(.top, 8)
 
 			Text(_headline)
@@ -91,7 +106,7 @@ struct BatchProgressView: View {
 		.padding(.bottom, 8)
 	}
 
-	/// Signed apps only count as settled while signing; the install pass has to move them again.
+	/// Signed apps only count as done while signing, installing moves them again
 	private var _fraction: Double {
 		guard !runner.items.isEmpty else { return 0 }
 		guard !runner.isFinished else { return 1 }
@@ -109,15 +124,11 @@ struct BatchProgressView: View {
 
 	private var _accent: Color {
 		guard runner.isFinished else { return .accentColor }
-		return runner.failed > 0 ? .orange : .green
+		return runner.failed > 0 || runner.held > 0 ? .orange : .green
 	}
 
 	private var _summaryIcon: String {
-		switch runner.phase {
-		case .signing: "signature"
-		case .installing: "square.and.arrow.down"
-		case .finished: runner.failed > 0 ? "exclamationmark.triangle.fill" : "checkmark"
-		}
+		runner.failed > 0 || runner.held > 0 ? "exclamationmark.triangle.fill" : "checkmark"
 	}
 
 	private var _headline: String {
@@ -133,15 +144,18 @@ struct BatchProgressView: View {
 				: ""
 		}
 
-		return runner.failed > 0
-			? .localized("%lld succeeded, %lld failed", arguments: runner.succeeded, runner.failed)
-			: .localized("%lld of %lld", arguments: runner.succeeded, runner.items.count)
+		guard runner.failed > 0 || runner.held > 0 else {
+			return .localized("%lld of %lld", arguments: runner.succeeded, runner.items.count)
+		}
+		var parts = [String.localized("%lld succeeded", arguments: runner.succeeded)]
+		if runner.failed > 0 { parts.append(.localized("%lld failed", arguments: runner.failed)) }
+		if runner.held > 0 { parts.append(.localized("%lld held for review", arguments: runner.held)) }
+		return parts.joined(separator: ", ")
 	}
 
 	// MARK: Rows
 
-	/// The layout stays identical across states only the trailing accessory and the second line
-	/// swap, otherwise every phase change re lays out the whole list.
+	/// Same layout in every state, or each phase change lays out the whole list again
 	@ViewBuilder
 	private func _row(for item: BatchItem) -> some View {
 		let isInstalling = runner.phase == .installing && item.state == .working
@@ -159,7 +173,7 @@ struct BatchProgressView: View {
 				} else {
 					Text(_subtitle(for: item))
 						.font(.subheadline)
-						.foregroundStyle(_isFailed(item) ? Color.red : .secondary)
+						.foregroundStyle(_isFailed(item) ? Color.red : item.state == .held ? .orange : .secondary)
 						.lineLimit(_expanded.contains(item.id) ? nil : 2)
 				}
 			}
@@ -177,6 +191,10 @@ struct BatchProgressView: View {
 		.padding(.vertical, 4)
 		.contentShape(Rectangle())
 		.onTapGesture {
+			if item.state == .held, runner.isFinished {
+				_reviewing = item
+				return
+			}
 			guard _isFailed(item) else { return }
 			withAnimation(.smooth) {
 				if _expanded.remove(item.id) == nil { _expanded.insert(item.id) }
@@ -198,6 +216,7 @@ struct BatchProgressView: View {
 		case .installed: .localized("Installed")
 		case .failed(let message): message
 		case .skipped: .localized("Skipped")
+		case .held: .localized("Needs review")
 		}
 	}
 
@@ -224,13 +243,15 @@ struct BatchProgressView: View {
 		case .skipped:
 			Image(systemName: "minus.circle")
 				.foregroundStyle(.secondary)
+		case .held:
+			Image(systemName: "exclamationmark.shield.fill")
+				.foregroundStyle(.orange)
 		}
 	}
 }
 
 // MARK: - View: Active install status
-/// Owns the installer observation so package and upload progress redraw this line alone
-/// instead of the whole queue.
+/// Watches the installer here, so progress redraws this line alone
 private struct BatchInstallStatusView: View {
 	@ObservedObject var installer: AppInstaller
 	@ObservedObject var viewModel: InstallerStatusViewModel
@@ -245,7 +266,10 @@ private struct BatchInstallStatusView: View {
 			ProgressView(value: viewModel.overallProgress)
 				.animation(.smooth, value: viewModel.overallProgress)
 
-			Label(viewModel.statusLabel, systemImage: viewModel.statusImage)
+			Label(
+				installer.isAwaitingVPN ? LoopbackVPN.connectingTitle : viewModel.statusLabel,
+				systemImage: installer.isAwaitingVPN ? "network" : viewModel.statusImage
+			)
 				.font(.subheadline)
 				.foregroundStyle(.secondary)
 				.labelStyle(.titleAndIcon)

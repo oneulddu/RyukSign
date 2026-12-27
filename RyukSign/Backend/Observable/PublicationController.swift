@@ -446,6 +446,7 @@ final class PublicationController: ObservableObject {
 				}
 			} catch { clean = false; Logger.misc.error("Widget reconciliation pending") }
 			WidgetCenter.shared.reloadTimelines(ofKind: UpdatesEnvelope.kind)
+			WidgetCenter.shared.reloadTimelines(ofKind: "overview")
 		}
 		let previous = cleanup
 		let recordID = journal?.id, legacyID = legacyCheckpoint?.transactionID

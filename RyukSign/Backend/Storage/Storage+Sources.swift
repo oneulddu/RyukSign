@@ -164,7 +164,7 @@ extension Storage {
 		}
 	}
 
-	private func changeAuthority(_ change: PremiumAuthority.Change, stage: () throws -> Void) throws {
+	func changeAuthority(_ change: PremiumAuthority.Change, stage: () throws -> Void) throws {
 		try context.performAndWait {
 			try requireReady()
 			do {

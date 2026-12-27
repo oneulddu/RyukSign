@@ -30,7 +30,15 @@ struct SigningOptionsView: View {
 			}
 		}
 
-		NBSection(.localized("Security")) {
+		NBSection(.localized("Entitlements")) {
+			_toggle(
+				.localized("Merge Entitlements"),
+				systemImage: "doc.badge.plus",
+				isOn: $options.mergeEntitlements,
+				temporaryValue: temporaryOptions?.mergeEntitlements
+			)
+			.disabled(options.appEntitlementsFile != nil)
+
 			_toggle(
 				.localized("Keychain Isolation"),
 				systemImage: "key",
@@ -38,14 +46,8 @@ struct SigningOptionsView: View {
 				temporaryValue: temporaryOptions?.keychainIsolation
 			)
 
-			_toggle(
-				.localized("Merge Entitlements"),
-				systemImage: "doc.text.magnifyingglass",
-				isOn: $options.mergeEntitlements,
-				temporaryValue: temporaryOptions?.mergeEntitlements
-			)
 		} footer: {
-			Text(.localized("Replaces wildcard keychain groups with the app's bundle identifier, preventing sideloaded apps from accessing each other's keychain entries."))
+			Text(verbatim: _entitlementsFooter)
 		}
 
 		NBSection(.localized("Sandbox Escape")) {
@@ -63,8 +65,24 @@ struct SigningOptionsView: View {
 				temporaryValue: temporaryOptions?.removeAppGroups
 			)
 			.disabled(options.signingOption == .onlyModify)
+
+			_toggle(
+				.localized("Scan Before Signing"),
+				systemImage: "magnifyingglass",
+				isOn: $options.escapeScan,
+				temporaryValue: temporaryOptions?.escapeScan
+			)
+
+			if temporaryOptions == nil {
+				NavigationLink(destination: EscapeScanSettingsView()) {
+					Label(.localized("Escape Scan"), systemImage: "checkmark.shield")
+				}
+			}
 		} footer: {
-			Text(.localized("Protects against the bad_query and worse_query exploits. The guard keeps App Groups working, but an app built to get around it still can. Removing App Groups fully blocks worse_query, but breaks widgets and extensions that share data."))
+			VStack(alignment: .leading, spacing: 6) {
+				Text(.localized("Protects against the bad_query, worse_query and hotd0g exploits. The guard keeps App Groups working but turns off Add to Siri, and an app built to get around it still can. Removing App Groups fully blocks worse_query, but breaks widgets and extensions that share data."))
+				Text(.localized("Scan Before Signing checks every binary for code these exploits use, including code built to get around the guard."))
+			}
 		}
 
 		NBSection(.localized("General")) {
@@ -114,6 +132,15 @@ struct SigningOptionsView: View {
 					isOn: $options.injectIntoExtensions,
 					temporaryValue: temporaryOptions?.injectIntoExtensions
 				)
+
+				_toggle(
+					.localized("Replace Existing Tweaks"),
+					systemImage: "arrow.triangle.2.circlepath",
+					isOn: $options.replaceExistingTweaks,
+					temporaryValue: temporaryOptions?.replaceExistingTweaks
+				)
+			} footer: {
+				Text(.localized("Replace Existing Tweaks swaps a dylib from an earlier sign for the new one with the same name, instead of adding a numbered copy. Leave it off if the app ships its own library with that name."))
 			}
 		}
 
@@ -172,6 +199,14 @@ struct SigningOptionsView: View {
 			)
 			
 			_toggle(
+				.localized("Remove Extensions"),
+				systemImage: "puzzlepiece.extension",
+				isOn: $options.removeExtensions,
+				temporaryValue: temporaryOptions?.removeExtensions,
+				newTag: "removeExtensions"
+			)
+
+			_toggle(
 				.localized("Remove Provisioning"),
 				systemImage: "doc.badge.gearshape",
 				isOn: $options.removeProvisioning,
@@ -185,7 +220,7 @@ struct SigningOptionsView: View {
 				temporaryValue: temporaryOptions?.removeWatchApp
 			)
 		} footer: {
-			Text(.localized("Removing the provisioning file will exclude the mobileprovision file from being embedded inside of the application when signing, to help prevent any detection."))
+			Text(.localized("Extensions are widgets, share sheets, rich notifications and Watch apps.") + "\n\n" + .localized("Removing the provisioning file will exclude the mobileprovision file from being embedded inside of the application when signing, to help prevent any detection."))
 		}
 		
 		Section {
@@ -290,25 +325,44 @@ struct SigningOptionsView: View {
 		} label: {
 			Label(title, systemImage: systemImage)
 		}
+		.settingsAnchor(title)
 	}
 	
 	@ViewBuilder
+	private var _entitlementsFooter: String {
+		var lines = [
+			String.localized("Merge Entitlements keeps the app's own keychain groups and fills your profile's wildcards with its bundle identifier."),
+			.localized("Keychain Isolation gives each app its own keychain group so sideloaded apps can't read each other's entries.")
+		]
+		if options.appEntitlementsFile != nil {
+			lines.append(.localized("Merging is off while a custom entitlements file is selected."))
+		} else if options.mergeEntitlements && options.keychainIsolation {
+			lines.append(.localized("With both on, the app keeps its own groups and saves new items to a private one."))
+		}
+		return lines.joined(separator: " ")
+	}
+
 	private func _toggle(
 		_ title: String,
 		systemImage: String,
 		isOn: Binding<Bool>,
-		temporaryValue: Bool? = nil
+		temporaryValue: Bool? = nil,
+		newTag: String? = nil
 	) -> some View {
 		Toggle(isOn: isOn) {
 			Label {
-				if let tempValue = temporaryValue, tempValue != isOn.wrappedValue {
-					Text(title).bold()
-				} else {
-					Text(title)
+				HStack(spacing: 8) {
+					if let tempValue = temporaryValue, tempValue != isOn.wrappedValue {
+						Text(title).bold()
+					} else {
+						Text(title)
+					}
+					if let newTag { NewTag(setting: newTag) }
 				}
 			} icon: {
 				Image(systemName: systemImage)
 			}
 		}
+		.settingsAnchor(title)
 	}
 }

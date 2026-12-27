@@ -10,7 +10,7 @@ import AltSourceKit
 import OSLog
 
 struct AppUpdate: Identifiable, Sendable {
-	struct Candidate: Identifiable, Sendable {
+	struct Candidate: Identifiable, Hashable, Sendable {
 		let sourceID: String
 		let sourceName: String
 		let repository: ASRepository
@@ -18,6 +18,9 @@ struct AppUpdate: Identifiable, Sendable {
 
 		var id: String { sourceID + "/" + app.currentUniqueId }
 		var version: String { app.currentVersion ?? "" }
+
+		static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+		func hash(into hasher: inout Hasher) { hasher.combine(id) }
 
 		func matches(_ pin: AppOrigin) -> Bool {
 			sourceID == pin.source && app.name == pin.name
@@ -206,6 +209,11 @@ final class AppUpdateChecker: ObservableObject {
 
 	// MARK: Compute
 
+	func recompute() async {
+		_recompute()
+		await _task?.value
+	}
+
 	private func _recompute() {
 		let sources = SourcesViewModel.shared.sources.compactMap { source, repo in
 			source.identifier.map { SourceSnapshot(id: $0, name: source.name ?? repo.name ?? "", repository: repo) }
@@ -230,7 +238,9 @@ final class AppUpdateChecker: ObservableObject {
 		if !_didPrune, !storage.context.hasChanges {
 			_didPrune = true
 			// Missing version/identifier excludes an app from updates, not from origin retention.
-			AppOrigins.shared.prune(keeping: Set(apps.compactMap(\.uuid)))
+			let uuids = Set(apps.compactMap(\.uuid))
+			AppOrigins.shared.prune(keeping: uuids)
+			AppOffload.shared.prune(keeping: uuids)
 		}
 
 		let input = Input(
@@ -247,7 +257,7 @@ final class AppUpdateChecker: ObservableObject {
 		for (key, copies) in Dictionary(grouping: library, by: \.key) where !input.ignored.contains(key) {
 			guard let latest = copies.max(by: { Self.isNewerGitHubVersion($1.installedVersion, than: $0.installedVersion) }) else { continue }
 			for copy in copies {
-				guard let origin = copy.origin, let (repo, releases) = inventories[origin.source],
+				guard let origin = copy.origin, let source = origin.source, let (repo, releases) = inventories[source],
 					  let update = GitHubDownload.update(for: origin, in: repo, releases: releases, newer: Self.isNewerGitHubVersion),
 					  Self.isNewerGitHubVersion(update.release.tag_name, than: latest.installedVersion) else { continue }
 				gitHubUpdates[copy.uuid] = update

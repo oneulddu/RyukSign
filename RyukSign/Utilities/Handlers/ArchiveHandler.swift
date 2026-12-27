@@ -60,7 +60,7 @@ final class ArchiveHandler: NSObject {
 		try AppArchiver.zip(
 			payload: payloadUrl,
 			to: ipaUrl,
-			compression: forExport ? Self.compressionLevel : .NoCompression,
+			compression: forExport ? Self.exportCompression : .NoCompression,
 			progress: { progress in
 				guard gate.admit(progress) else { return }
 				Task { @MainActor in
@@ -112,6 +112,11 @@ final class ArchiveHandler: NSObject {
 	static var compressionLevel: ZipCompression {
 		let raw = UserDefaults.standard.object(forKey: compressionKey) as? Int
 		return raw.flatMap(ZipCompression.init(rawValue:)) ?? .DefaultCompression
+	}
+
+	static var exportCompression: ZipCompression {
+		let level = compressionLevel
+		return level == .NoCompression ? .DefaultCompression : level
 	}
 }
 

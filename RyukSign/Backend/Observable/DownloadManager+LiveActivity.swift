@@ -8,27 +8,29 @@ import Combine
 import UIKit
 import UserNotifications
 import BackgroundTasks
+import SwiftUI
+
+#if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
 import ActivityKit
 
 extension DownloadManager {
 	// MARK: - Live Activity Methods
 
-	private func truncateAppName(_ name: String, maxLength: Int = 15) -> String {
-		if name.count <= maxLength {
-			return name
-		}
-		let truncated = String(name.prefix(maxLength - 1))
-		return truncated + "…"
+	private var activityNames: [String] {
+		let running = downloads.map(\.id).filter { allActivityDownloads[$0] != nil }
+		let finished = allActivityDownloads.keys.filter { !running.contains($0) }.sorted()
+		return DownloadActivityAttributes.ContentState.shortened((running + finished).compactMap { allActivityDownloads[$0]?.fileName })
 	}
 
-	private func formatAppNamesList(_ downloads: [Download]) -> [String] {
-		return downloads.map { truncateAppName($0.fileName) }
+	var activityTint: [Double] {
+		var (red, green, blue): (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
+		UIColor(Color.userTint).getRed(&red, green: &green, blue: &blue, alpha: nil)
+		return [red, green, blue].map(Double.init)
 	}
 
 	private func cleanupAllLiveActivities() async {
 		guard #available(iOS 16.2, *) else { return }
-		// End existing activities to prevent duplicates.
-		for activity in Activity<DownloadActivityAttributes>.activities {
+		for activity in Activity<DownloadActivityAttributes>.activities where activity.id != _downloadActivity?.id {
 			await activity.end(
 				ActivityContent(
 					state: activity.content.state,
@@ -47,12 +49,11 @@ extension DownloadManager {
 			return
 		}
 
-		// Timer, didWriteData and startDownload can all call this concurrently — don't double-create.
+		// The timer, didWriteData and startDownload can all get here at once
 		if isCreatingLiveActivity {
 			return
 		}
 
-		// Imports (onlyArchiving) have no bytes, so only spawn for a real network download.
 		let hasNetworkDownload = downloads.contains {
 			!$0.onlyArchiving && $0.progress >= 0 && $0.progress < 1.0 && !$0.isPaused
 		}
@@ -73,20 +74,20 @@ extension DownloadManager {
 		guard #available(iOS 16.2, *) else { return }
 		guard downloadActivity == nil else { return }
 
-		// Imports (onlyArchiving) carry no bytes and would show a permanent 0% entry — exclude them.
+		// Imports carry no bytes and would sit at 0%
 		let activeDownloads = downloads.filter { !$0.onlyArchiving && $0.progress >= 0 && $0.progress < 1.0 && !$0.isPaused }
 		guard !activeDownloads.isEmpty else { return }
 
 		completedDownloadNames = []
-		allActivityDownloads = Dictionary(uniqueKeysWithValues: activeDownloads.map {
+		allActivityDownloads = Dictionary(activeDownloads.map {
 			($0.id, (fileName: $0.fileName, downloaded: $0.bytesDownloaded, total: $0.totalBytes))
-		})
+		}) { $1 }
 
 		let currentFileName = activeDownloads.count > 1
-			? "Multiple Downloads"
-			: (activeDownloads.first?.fileName ?? "Download")
+			? .localized("Multiple Downloads")
+			: (activeDownloads.first?.fileName ?? .localized("Download"))
 
-		let appNames = Array(allActivityDownloads.values.map { truncateAppName($0.fileName) })
+		let appNames = activityNames
 
 		let totalProgress = activeDownloads.reduce(0.0) { $0 + $1.progress }
 		let averageProgress = activeDownloads.isEmpty ? 0.0 : totalProgress / Double(activeDownloads.count)
@@ -106,7 +107,8 @@ extension DownloadManager {
 			estimatedCompletionDate: nil,
 			isCompleted: false,
 			isPaused: false,
-			phase: .downloading
+			phase: .downloading,
+			tint: activityTint
 		)
 
 		let attributes = DownloadActivityAttributes(startTime: Date())
@@ -161,7 +163,8 @@ extension DownloadManager {
 			estimatedCompletionDate: nil,
 			isCompleted: false,
 			isPaused: hasPausedDownloads,
-			phase: .paused
+			phase: .paused,
+			tint: activityTint
 		)
 
 		Task { @MainActor [weak self] in
@@ -195,8 +198,9 @@ extension DownloadManager {
 		let shouldThrottle = downloadActivity != nil && now.timeIntervalSince(lastUpdateTime) < updateThrottle
 		guard !shouldThrottle else { return }
 		lastUpdateTime = now
+		if !activeDownloads.isEmpty { isActivityShowingCompletion = false }
 
-		// Imports (onlyArchiving) have no network bytes and would skew aggregate progress — skip them.
+		// Imports carry no bytes and would skew the total
 		for download in activeDownloads where !download.onlyArchiving {
 			allActivityDownloads[download.id] = (
 				fileName: download.fileName,
@@ -205,7 +209,7 @@ extension DownloadManager {
 			)
 		}
 
-		// Across the whole session — includes finished-but-not-yet-archived downloads.
+		// The whole session, also finished downloads that aren't archived yet
 		let totalBytesDownloaded = allActivityDownloads.values.reduce(Int64(0)) { $0 + $1.downloaded }
 		let totalBytesExpected = allActivityDownloads.values.reduce(Int64(0)) { $0 + $1.total }
 
@@ -219,24 +223,28 @@ extension DownloadManager {
 		}
 
 		// Keep names until archived (not when downloading finishes).
-		let appNames = Array(allActivityDownloads.values.map { truncateAppName($0.fileName) })
+		let appNames = activityNames
 		let totalCount = allActivityDownloads.count
 
-		// The "X" in "X/Y" — counts finished downloads, not finished archives.
+		// Counts finished downloads, not finished archives
 		let finishedDownloadingCount = finishedDownloadingIDs.count
 
 		let currentFileName = totalCount > 1
-			? "Multiple Downloads"
-			: (allActivityDownloads.values.first?.fileName ?? activeDownloads.first?.fileName ?? "Download")
+			? .localized("Multiple Downloads")
+			: (allActivityDownloads.values.first?.fileName ?? activeDownloads.first?.fileName ?? .localized("Download"))
 
 		let summary = DownloadProgressSummary(downloads.filter { !$0.onlyArchiving })
 		let isDownloading = summary.phase == .downloading
+		// Finished ones still count here, or the bar would jump back when one is done
+		let progress = (isDownloading || summary.phase == .paused) && totalBytesExpected > 0
+			? min(Double(totalBytesDownloaded) / Double(totalBytesExpected), 1)
+			: summary.progress
 		let isPaused = summary.phase == .paused
 
 		let contentState = DownloadActivityAttributes.ContentState(
 			currentDownload: finishedDownloadingCount,
 			totalDownloads: totalCount,
-			overallProgress: summary.progress,
+			overallProgress: progress,
 			currentFileName: currentFileName,
 			appNames: appNames,
 			totalBytesDownloaded: totalBytesDownloaded,
@@ -246,7 +254,8 @@ extension DownloadManager {
 			estimatedCompletionDate: isDownloading ? estimatedCompletionDate : nil,
 			isCompleted: false,
 			isPaused: isPaused,
-			phase: summary.phase
+			phase: summary.phase,
+			tint: activityTint
 		)
 
 		let staleDate = Date().addingTimeInterval(10)
@@ -268,7 +277,7 @@ extension DownloadManager {
 				}
 			}
 		} else if !isCreatingLiveActivity {
-			// Only seed from real network downloads; a pure-import session must not spawn one.
+			// Imports alone must not start one
 			guard totalCount > 0 else { return }
 			let attributes = DownloadActivityAttributes(startTime: Date())
 			isCreatingLiveActivity = true
@@ -315,56 +324,60 @@ extension DownloadManager {
 	private struct TimeoutError: Error {}
 
 	private func completeLiveActivity() {
-		guard #available(iOS 16.2, *), let activity = _downloadActivity else { return }
+		guard #available(iOS 16.2, *), let activity = _downloadActivity, !isActivityShowingCompletion else { return }
 
-		// In foreground, dismiss instead of showing a completion banner.
 		if !isAppInBackground {
 			dismissLiveActivityImmediately()
 			return
 		}
-
-		let completedNames = completedDownloadNames.isEmpty
-			? activity.content.state.appNames
-			: completedDownloadNames.map { truncateAppName($0) }
-
-		// Keep the original total so the banner reads X/X.
-		let totalCount = activity.content.state.totalDownloads
-
-		let completionState = DownloadActivityAttributes.ContentState(
-			currentDownload: totalCount,
-			totalDownloads: totalCount,
-			overallProgress: 1.0,
-			currentFileName: completedNames.count > 1 ? "Multiple Downloads" : (completedNames.first ?? "Download"),
-			appNames: completedNames,
-			totalBytesDownloaded: activity.content.state.totalBytesExpected,
-			totalBytesExpected: activity.content.state.totalBytesExpected,
-			bytesPerSecond: 0,
-			lastUpdateTime: Date(),
-			estimatedCompletionDate: nil,
-			isCompleted: true,
-			isPaused: false,
-			phase: .completed
-		)
-
-		forceNextProgressUpdate()
+		if MainActor.assumeIsolated({ JobActivity.shared.takeOver(activity) }) { return forgetLiveActivity() }
 		isActivityShowingCompletion = true
 
-		Task { @MainActor [weak self] in
-			guard let self = self else { return }
+		let names = completedDownloadNames.isEmpty
+			? activity.content.state.appNames
+			: DownloadActivityAttributes.ContentState.shortened(completedDownloadNames)
+		let count = max(completedDownloadNames.count, names.count)
 
-			do {
-				try await withTimeout(seconds: 2.0) {
-					await activity.update(
-						ActivityContent(state: completionState, staleDate: nil)
-					)
-				}
-				// Left alive in Notification Center; dismissed when the app becomes active.
-			} catch {
-				self.downloadActivity = nil
-				self.activityStateTask?.cancel()
-				self.activityStateTask = nil
+		var state = activity.content.state
+		state.currentDownload = count
+		state.totalDownloads = count
+		state.overallProgress = 1
+		state.appNames = Array(names)
+		state.bytesPerSecond = 0
+		state.lastUpdateTime = Date()
+		state.estimatedCompletionDate = nil
+		state.isCompleted = true
+		state.isPaused = false
+		state.phase = .completed
+		let content = ActivityContent(state: state, staleDate: nil)
+
+		let task = UIApplication.shared.beginBackgroundTask()
+		Task { @MainActor in
+			await activity.update(content)
+			// Ending takes it off the Dynamic Island, so it gets a moment there first
+			try? await Task.sleep(for: .seconds(4))
+			if isActivityShowingCompletion, downloads.isEmpty {
+				await activity.end(content, dismissalPolicy: .after(.now + 600))
+				forgetLiveActivity()
 			}
+			UIApplication.shared.endBackgroundTask(task)
 		}
+	}
+
+	private func forgetLiveActivity() {
+		downloadActivity = nil
+		activityStateTask?.cancel()
+		activityStateTask = nil
+		allActivityDownloads = [:]
+		finishedDownloadingIDs = []
+		completedDownloadNames = []
+		isActivityShowingCompletion = false
+	}
+
+	/// Finished ones stay on the Lock Screen until the app is opened
+	func dismissFinishedLiveActivities() {
+		let isBusy = MainActor.assumeIsolated { JobActivity.shared.isRunning }
+		if downloadActivity == nil, !isCreatingLiveActivity, !isBusy { Task { await cleanupAllLiveActivities() } }
 	}
 
 	func endLiveActivity() {
@@ -383,13 +396,18 @@ extension DownloadManager {
 				dismissalPolicy: .immediate
 			)
 
-			await MainActor.run {
-				self.downloadActivity = nil
-				self.activityStateTask?.cancel()
-				self.activityStateTask = nil
-				self.allActivityDownloads = [:]
-				self.finishedDownloadingIDs = []
-			}
+			await MainActor.run { self.forgetLiveActivity() }
 		}
 	}
 }
+#else
+// Mac has no Lock Screen or Dynamic Island to show Live Activities on.
+extension DownloadManager {
+	func startLiveActivityIfNeeded() {}
+	func updateLiveActivity(activeDownloads: [Download]) {}
+	func updateLiveActivityWithPausedState(activeDownloads: [Download]) {}
+	func endLiveActivity() {}
+	func dismissLiveActivityImmediately() {}
+	func dismissFinishedLiveActivities() {}
+}
+#endif

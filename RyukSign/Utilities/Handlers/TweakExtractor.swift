@@ -2,15 +2,10 @@
 //  TweakExtractor.swift
 //  RyukSign
 //
-//  Pulls injectable artifacts (.dylib / .framework / .bundle / .deb) out of an
-//  existing .app bundle or an .ipa/.tipa archive so they can be imported into the
-//  Tweak Manager. Callers are responsible for cleaning up any returned work dir.
-//
 
 import Foundation
 import OSLog
 
-/// A single injectable artifact discovered inside an app or archive.
 struct TweakCandidate: Identifiable, Equatable {
 	let id = UUID()
 	/// On-disk location (inside a temp work dir for IPA scans, or inside the app for library scans).
@@ -19,7 +14,6 @@ struct TweakCandidate: Identifiable, Equatable {
 	let name: String
 	let type: TweakFileType
 	let size: Int64
-	/// Path relative to the scanned `.app`, for display/disambiguation.
 	let relativePath: String
 	/// Containing folder relative to the app/archive root ("" means the root).
 	let folder: String
@@ -36,7 +30,7 @@ enum TweakExtractorError: Error, LocalizedError {
 	var errorDescription: String? {
 		switch self {
 		case .payloadNotFound:
-			return "No .app was found inside the archive."
+			return .localized("No .app was found inside the archive.")
 		case .extractionFailed(let message):
 			return message
 		}
@@ -46,13 +40,11 @@ enum TweakExtractorError: Error, LocalizedError {
 enum TweakExtractor {
 	private static let _fm = FileManager.default
 
-	/// File/bundle extensions we consider injectable tweak material. `.appex` is an app
-	/// extension (placed in PlugIns/), the rest are dylib/deb/framework/bundle tweaks.
+	/// `.appex` goes in PlugIns, the rest are injected
 	private static let _injectableExtensions: Set<String> = ["dylib", "framework", "bundle", "deb", "appex"]
 
 	// MARK: - Public entry points
 
-	/// Scans an already-extracted `.app` directory (e.g. a Library app). Nothing to clean up.
 	static func candidates(inApp appURL: URL) -> [TweakCandidate] {
 		_scan(appURL, appRoot: appURL)
 	}
@@ -62,13 +54,13 @@ enum TweakExtractor {
 		_scan(directory, appRoot: directory)
 	}
 
-	/// Unzips `archive` into a fresh temp dir and scans it. Caller MUST delete the returned dir.
+	/// The caller has to delete the returned folder
 	static func extract(fromZip archive: URL) async throws -> (workDir: URL, candidates: [TweakCandidate]) {
 		let workDir = _fm.temporaryDirectory
 			.appendingPathComponent("FeatherZipExtract_\(UUID().uuidString)", isDirectory: true)
 		do {
 			try _fm.createDirectoryIfNeeded(at: workDir)
-			try await _unzip(archive, to: workDir)
+			try await AppArchiver.unzip(archive, to: workDir)
 		} catch {
 			try? _fm.removeItem(at: workDir)
 			throw TweakExtractorError.extractionFailed(error.localizedDescription)
@@ -76,8 +68,7 @@ enum TweakExtractor {
 		return (workDir, _scan(workDir, appRoot: workDir))
 	}
 
-	/// Unzips an IPA/TIPA into a fresh temp work dir and scans its `.app`.
-	/// - Returns: the work dir (caller MUST delete it once done importing) and the found candidates.
+	/// The caller has to delete the returned folder
 	static func extract(fromIPA ipaURL: URL, progress: ((Double) -> Void)? = nil) async throws -> (workDir: URL, candidates: [TweakCandidate]) {
 		let workDir = _fm.temporaryDirectory
 			.appendingPathComponent("FeatherTweakExtract_\(UUID().uuidString)", isDirectory: true)
@@ -92,7 +83,7 @@ enum TweakExtractor {
 			let localCopy = workDir.appendingPathComponent(ipaURL.lastPathComponent)
 			try _fm.copyItem(at: ipaURL, to: localCopy)
 
-			try await _unzip(localCopy, to: workDir, progress: progress)
+			try await AppArchiver.unzip(localCopy, to: workDir, progress: progress)
 			try? _fm.removeItem(at: localCopy)
 		} catch let error as TweakExtractorError {
 			try? _fm.removeItem(at: workDir)
@@ -113,26 +104,6 @@ enum TweakExtractor {
 
 	// MARK: - Internal
 
-	private static func _unzip(_ archive: URL, to destination: URL, progress: ((Double) -> Void)? = nil) async throws {
-		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-			DispatchQueue.global(qos: .utility).async {
-				do {
-					try ArchiveExtraction.unzip(
-						archive,
-						to: destination,
-						bufferSize: AppFileHandler.extractionBufferSize,
-						useZlib: true,
-						policy: .userImport,
-						progress: progress
-					)
-					continuation.resume()
-				} catch {
-					continuation.resume(throwing: error)
-				}
-			}
-		}
-	}
-
 	private static func _firstApp(in directory: URL) -> URL? {
 		guard let contents = try? _fm.contentsOfDirectory(
 			at: directory,
@@ -142,12 +113,10 @@ enum TweakExtractor {
 		return contents.first { $0.pathExtension.lowercased() == "app" && $0.hasDirectoryPath }
 	}
 
-	/// Recursively walks `root`, recording injectable artifacts. Does NOT descend into a
-	/// `.framework`/`.bundle` once matched (it's imported whole), nor follow symlinks.
+	/// Frameworks and bundles are taken whole, symlinks are skipped
 	private static func _scan(_ root: URL, appRoot: URL) -> [TweakCandidate] {
 		var results: [TweakCandidate] = []
 		_walk(root, appRoot: appRoot, into: &results)
-		// Stable, readable ordering: by type then name.
 		return results.sorted {
 			$0.type.rawValue == $1.type.rawValue
 				? $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
@@ -170,11 +139,9 @@ enum TweakExtractor {
 			let isDir = values?.isDirectory ?? url.hasDirectoryPath
 
 			if _injectableExtensions.contains(ext) {
-				// framework/bundle are directories taken whole; dylib/deb are files.
 				if let candidate = _makeCandidate(url, appRoot: appRoot) {
 					results.append(candidate)
 				}
-				// Don't descend into a matched bundle/framework.
 				continue
 			}
 
@@ -206,7 +173,6 @@ enum TweakExtractor {
 		)
 	}
 
-	/// Size of a file, or the recursive total for a directory (framework/bundle).
 	static func directorySize(at url: URL) -> Int64 {
 		_fm.allocatedSize(at: url)
 	}

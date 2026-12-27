@@ -8,7 +8,6 @@ import Combine
 import UIKit
 import UserNotifications
 import BackgroundTasks
-import ActivityKit
 
 class Download: Identifiable, @unchecked Sendable {
 	@Published var progress: Double = 0.0
@@ -19,6 +18,9 @@ class Download: Identifiable, @unchecked Sendable {
 	@Published var isPaused: Bool = false
 	@Published var isImporting: Bool = false
 	@Published var isSigning: Bool = false
+
+	/// Network drops resume on their own, this one waits for the user
+	var isPausedByUser = false
 
 	var phase: DownloadPhase {
 		if isSigning { return .signing }
@@ -34,7 +36,7 @@ class Download: Identifiable, @unchecked Sendable {
 		case .queued: return 0
 		case .downloading, .paused: return progress
 		case .importing: return unpackageProgress
-		case .signing, .completed: return 1
+		case .signing, .installing, .completed: return 1
 		}
 	}
 
@@ -91,9 +93,24 @@ class Download: Identifiable, @unchecked Sendable {
 		set { lifecycle.withLock { _acquisition = newValue } }
 	}
 	var action: AutoSignManager.Action?
+	var iconURL: URL?
+
+	var canPause: Bool {
+		!onlyArchiving && (phase == .downloading || phase == .queued)
+	}
 
 	var isManual: Bool {
 		id.contains("FeatherManualDownload")
+	}
+
+	var sourceAppID: String { DownloadManager.sourceAppID(of: id, url: url) }
+
+	var libraryOrigin: AppOrigin? {
+		guard !onlyArchiving, !url.isFileURL else { return origin }
+		var resolved = origin ?? AppOrigin(source: nil, appID: nil, name: nil, version: nil)
+		resolved.downloadURL = url
+		resolved.expectation = expectation
+		return resolved
 	}
 
 	init(
@@ -108,7 +125,8 @@ class Download: Identifiable, @unchecked Sendable {
 		self.expectation = expectation
 		self.url = url
 		self.onlyArchiving = onlyArchiving
-		self.fileName = appName ?? url.lastPathComponent
+		let name = appName ?? url.lastPathComponent
+		self.fileName = [".ipa", ".tipa"].first(where: name.lowercased().hasSuffix).map { String(name.dropLast($0.count)) } ?? name
 		self.appDescription = appDescription
 	}
 
@@ -162,6 +180,8 @@ struct DownloadProgressSummary: Equatable {
 	let pausedCount: Int
 	let importingCount: Int
 	let signingCount: Int
+	/// Only files from the device, nothing is downloaded
+	let isLocal: Bool
 
 	init(_ downloads: [Download]) {
 		let byPhase = Dictionary(grouping: downloads, by: \.phase)
@@ -173,6 +193,7 @@ struct DownloadProgressSummary: Equatable {
 		pausedCount = byPhase[.paused]?.count ?? 0
 		importingCount = importing.count
 		signingCount = signing.count
+		isLocal = downloads.allSatisfy(\.onlyArchiving)
 
 		if !pending.isEmpty {
 			phase = downloadingCount == 0 && pausedCount > 0 ? .paused : .downloading

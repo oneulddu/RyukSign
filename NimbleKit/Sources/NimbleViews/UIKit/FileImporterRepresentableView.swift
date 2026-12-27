@@ -8,6 +8,37 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+#if targetEnvironment(macCatalyst)
+@available(iOS 17.0, *)
+extension FileImporterRepresentableView {
+	@MainActor public static func present(
+		from presenter: UIViewController,
+		allowedContentTypes: [UTType],
+		allowsMultipleSelection: Bool,
+		completion: @escaping (Result<[URL], Error>) -> Void
+	) {
+		let host = UIHostingController(rootView: AnyView(Color.clear))
+		let finish: (Result<[URL], Error>) -> Void = { [weak host] result in
+			host?.willMove(toParent: nil)
+			host?.view.removeFromSuperview()
+			host?.removeFromParent()
+			completion(result)
+		}
+		host.rootView = AnyView(Color.clear.fileImporter(
+			isPresented: .constant(true),
+			allowedContentTypes: allowedContentTypes,
+			allowsMultipleSelection: allowsMultipleSelection,
+			onCompletion: finish,
+			onCancellation: { finish(.success([])) }
+		))
+		presenter.addChild(host)
+		host.view.frame = .zero
+		presenter.view.addSubview(host.view)
+		host.didMove(toParent: presenter)
+	}
+}
+#endif
+
 public struct FileImporterRepresentableView: UIViewControllerRepresentable {
 	public var allowedContentTypes: [UTType]
 	public var allowsMultipleSelection: Bool = false

@@ -14,44 +14,13 @@ import NimbleExtensions
 struct SigningView: View {
 	@Environment(\.dismiss) var dismiss
 	@State private var _temporaryOptions: Options = OptionsManager.shared.options
-	@State private var _temporaryCertificate: Int
+	@State private var _temporaryCertificate: String
+	@State private var _isAddingCertificate = false
 	@State private var _isSigning = false
 	@State private var _preflight: Task<Void, Never>?
 	@State private var _compatibilityAlert: CompatibilityAlert?
-	@State private var _isLogPresenting = false
-	@State private var _postSignAction: (() -> Void)? = nil
 	@State private var _identityWarning: IdentityWarning?
 	@State private var _signingStartedAt: Date?
-	@State var appIcon: UIImage?
-	@AppStorage("RyukSign.autoShowSigningLogs") private var _autoShowLogs: Bool = false
-
-	// MARK: Fetch
-	@FetchRequest(
-		entity: CertificatePair.entity(),
-		sortDescriptors: CertificatePair.sortDescriptors,
-		animation: .snappy
-	) private var certificates: FetchedResults<CertificatePair>
-
-	private func _selectedCert() -> CertificatePair? {
-		guard _temporaryOptions.signingOption == .default, certificates.indices.contains(_temporaryCertificate) else { return nil }
-		return certificates[_temporaryCertificate]
-	}
-
-	private func _provisioningIdentifier() -> String? {
-		guard
-			let cert = _selectedCert(),
-			let decoded = Storage.shared.getProvisionFileDecoded(for: cert),
-			let appId = decoded.Entitlements?["application-identifier"]?.value as? String
-		else {
-			return nil
-		}
-
-		let bundleId = appId.drop { $0 != "." }.dropFirst()
-		guard !bundleId.isEmpty, !bundleId.contains("*") else { return nil }
-		return String(bundleId)
-	}
-
-	var app: AppInfoPresentable
 
 	private struct CompatibilityAlert: Identifiable {
 		let id = UUID()
@@ -59,82 +28,69 @@ struct SigningView: View {
 		let proceed: (() -> Void)?
 	}
 
-	/// Signing this app itself under another identifier installs a second copy instead of updating it in place.
 	private struct IdentityWarning {
 		let selfIdentifier: String
 		let effectiveIdentifier: String?
 		let options: Options
 	}
+	@State private var _isLogPresenting = false
+	@State private var _postSignAction: (() -> Void)? = nil
+	@State var appIcon: UIImage?
+	@AppStorage("RyukSign.autoShowSigningLogs") private var _autoShowLogs: Bool = false
+	@Environment(\.horizontalSizeClass) private var _sizeClass
 
+	// MARK: Fetch
+	@FetchRequest(
+		entity: CertificatePair.entity(),
+		sortDescriptors: CertificatePair.sortDescriptors,
+		animation: .snappy
+	) private var certificates: FetchedResults<CertificatePair>
+	
+	private func _selectedCert() -> CertificatePair? {
+		certificates.selected(_temporaryCertificate)
+	}
+
+	
+	var app: AppInfoPresentable
+	
 	init(app: AppInfoPresentable) {
 		self.app = app
-		__temporaryCertificate = State(initialValue: Storage.shared.selectedCertificateIndex())
+		__temporaryCertificate = State(initialValue: UserDefaults.standard.string(forKey: Storage.selectedCertUUIDKey) ?? "")
 	}
 		
 	// MARK: Body
     var body: some View {
 		NBNavigationView("", displayMode: .inline) {
 			ScrollViewReader { proxy in
-				Form {
-					SigningCustomizationView(
-						app: app,
-						options: $_temporaryOptions,
-						appIcon: $appIcon,
-						identifierSuggestion: _provisioningIdentifier()
-					)
-					if _temporaryOptions.signingOption == .default { _cert() }
-					SigningAdvancedView(
-						app: app,
-						options: $_temporaryOptions,
-						certificate: _selectedCert(),
-						scrollProxy: proxy
-					)
-
-					// horrible
-					Rectangle()
-						.foregroundStyle(.clear)
-						.frame(height: 30)
-						.listRowBackground(EmptyView())
-				}
-			}
-			.disabled(_isSigning || _preflight != nil)
-			.animation(.smooth, value: _isSigning)
-			.overlay {
-				VStack(spacing: 0) {
-					Spacer()
-					NBVariableBlurView()
-						.frame(height: UIDevice.current.userInterfaceIdiom == .pad ? 60 : 80)
-						.rotationEffect(.degrees(180))
-						.overlay {
-							Button {
-								if _isSigning {
-									_isLogPresenting = true
-								} else {
-									_start()
-								}
-							} label: {
-								NBSheetButton(title: .localized(_isSigning ? "Show Logs" : "Start Signing"), style: .prominent)
-									.overlay(alignment: .trailing) {
-										if _isSigning, let start = _signingStartedAt {
-											SigningProgressBadge(startedAt: start)
-												.padding(.trailing, 28)
-												.allowsHitTesting(false)
-										}
-									}
-									.padding()
-							}
-							.buttonStyle(.plain)
-							.disabled(_preflight != nil)
-							.offset(y: UIDevice.current.userInterfaceIdiom == .pad ? -20 : -40)
+				if _sizeClass == .regular {
+					HStack(spacing: 0) {
+						Form {
+							_identity()
+							_signBarSpace
 						}
+						.disabled(_isSigning)
+						.overlay { _signBar }
+						Form {
+							_advanced(proxy)
+						}
+						.disabled(_isSigning)
+					}
+				} else {
+					Form {
+						_identity()
+						_advanced(proxy)
+						_signBarSpace
+					}
+					.disabled(_isSigning)
+					.overlay { _signBar }
 				}
-				.ignoresSafeArea(edges: .bottom)
 			}
-
+			.animation(.smooth, value: _isSigning)
+			.disabled(_preflight != nil)
 			.toolbar {
 				NBToolbarButton(role: .dismiss)
 				ToolbarItem(placement: .principal) {
-					Image("Glyph")
+					Image("RyukGlyph")
 						.resizable()
 						.scaledToFit()
 						.frame(height: 38)
@@ -149,6 +105,12 @@ struct SigningView: View {
 					_temporaryOptions = OptionsManager.shared.options
 					_temporaryOptions.resetPerApp(for: app)
 					appIcon = nil
+				}
+				ToolbarItem(placement: .topBarTrailing) {
+					SigningPresetsMenu(options: _temporaryOptions, icon: appIcon) { preset in
+						_temporaryOptions = preset.options
+						appIcon = preset.icon
+					}
 				}
 			}
 			.sheet(isPresented: $_isLogPresenting, onDismiss: {
@@ -202,6 +164,64 @@ struct SigningView: View {
 // MARK: - Extension: View
 extension SigningView {
 	@ViewBuilder
+	private func _identity() -> some View {
+		SigningCustomizationView(
+			app: app,
+			options: $_temporaryOptions,
+			appIcon: $appIcon,
+			identifierSuggestion: Storage.shared.provisionIdentifier(for: _selectedCert(), app: app.identifier)
+		)
+		_cert()
+	}
+
+	private func _advanced(_ proxy: ScrollViewProxy) -> some View {
+		SigningAdvancedView(
+			app: app,
+			options: $_temporaryOptions,
+			certificate: _selectedCert(),
+			scrollProxy: proxy
+		)
+	}
+
+	private var _signBarSpace: some View {
+		Rectangle()
+			.foregroundStyle(.clear)
+			.frame(height: 30)
+			.listRowBackground(EmptyView())
+	}
+
+	private var _signBar: some View {
+		VStack(spacing: 0) {
+			Spacer()
+			NBVariableBlurView()
+				.frame(height: UIDevice.current.userInterfaceIdiom == .pad ? 60 : 80)
+				.rotationEffect(.degrees(180))
+				.overlay {
+					Button {
+						if _isSigning {
+							_isLogPresenting = true
+						} else {
+							_start()
+						}
+					} label: {
+						NBSheetButton(title: .localized(_isSigning ? "Show Logs" : "Start Signing"), style: .prominent)
+							.overlay(alignment: .trailing) {
+								if _isSigning, let start = _signingStartedAt {
+									SigningProgressBadge(startedAt: start)
+										.padding(.trailing, 28)
+										.allowsHitTesting(false)
+								}
+							}
+							.padding()
+					}
+					.buttonStyle(.plain)
+					.offset(y: UIDevice.current.userInterfaceIdiom == .pad ? -20 : -40)
+				}
+		}
+		.ignoresSafeArea(edges: .bottom)
+	}
+
+	@ViewBuilder
 	private func _cert() -> some View {
 		NBSection(.localized("Signing")) {
 			if let cert = _selectedCert() {
@@ -213,10 +233,18 @@ extension SigningView {
 					)
 				}
 			} else {
-				Text(.localized("No Certificate"))
-					.font(.footnote)
-					.foregroundColor(.disabled())
+				Button {
+					_isAddingCertificate = true
+				} label: {
+					Label(.localized("Add Certificate"), systemImage: "plus.circle")
+				}
 			}
+		}
+		.sheet(isPresented: $_isAddingCertificate, onDismiss: {
+			if let uuid = certificates.first?.uuid { _temporaryCertificate = uuid }
+		}) {
+			CertificatesAddView()
+				.presentationDetents([.medium])
 		}
 	}
 	
@@ -226,6 +254,19 @@ extension SigningView {
 extension SigningView {
 	private func _start() {
 		guard !_isSigning, _preflight == nil, _compatibilityAlert == nil, _identityWarning == nil else { return }
+		guard
+			_selectedCert() != nil || _temporaryOptions.signingOption != .default
+		else {
+			UIAlertController.showAlertWithCancel(
+				title: .localized("No Certificate"),
+				message: .localized("Import a certificate to start signing."),
+				actions: [UIAlertAction(title: .localized("Add Certificate"), style: .default) { _ in
+					_isAddingCertificate = true
+				}]
+			)
+			return
+		}
+
 		let options = _temporaryOptions
 		if let warning = _selfIdentityWarning(for: options) {
 			_identityWarning = warning
@@ -235,12 +276,8 @@ extension SigningView {
 	}
 
 	private func _selfIdentityWarning(for options: Options) -> IdentityWarning? {
-		guard
-			let selfIdentifier = Bundle.main.bundleIdentifier,
-			app.identifier == selfIdentifier || app.originalIdentifier == selfIdentifier
-		else {
-			return nil
-		}
+		guard let selfIdentifier = Bundle.main.bundleIdentifier,
+			  app.identifier == selfIdentifier || app.originalIdentifier == selfIdentifier else { return nil }
 		let effective = options.effectiveIdentifier(for: app)
 		guard effective != selfIdentifier else { return nil }
 		return IdentityWarning(selfIdentifier: selfIdentifier, effectiveIdentifier: effective, options: options)
@@ -272,6 +309,8 @@ extension SigningView {
 		_signingStartedAt = Date()
 		_isSigning = true
 		if _autoShowLogs { _isLogPresenting = true }
+		let name = options.appName ?? app.name ?? .localized("Unknown")
+		JobActivity.shared.begin(.signing, name)
 
 		FR.signPackageFile(
 			app,
@@ -281,11 +320,19 @@ extension SigningView {
 		) { result in
 			switch result {
 			case .failure(let error):
+				JobActivity.shared.finish(.signing, .failed)
 				// Keep the sheet open so the user can fix and retry.
 				_isSigning = false
-				Toast.error(error.localizedDescription, duration: .sticky)
+				if error is EscapeScanGate.Cancelled {
+					Toast.info(error.localizedDescription, systemImage: "checkmark.shield")
+				} else {
+					DownloadAlert.reportSigning(failed: [name])
+					Toast.error(error.localizedDescription, duration: .sticky)
+				}
 			case .success(let signed):
 				_isSigning = false
+				JobActivity.shared.finish(.signing, .done)
+				DownloadAlert.reportSigning(signed: [name])
 				Toast.success(.localized("Signed successfully"), systemImage: "checkmark.seal.fill")
 
 				let finish = {
@@ -355,7 +402,7 @@ private struct SigningProgressBadge: View {
 		var reached: Double?
 		// Newest first; anything older belongs to a previous run.
 		for entry in _log.lines {
-			guard let date = entry.date, date >= startedAt else { break }
+			guard let date = entry.date, !(date < startedAt) else { break }
 			if let milestone = Self._milestones.first(where: { Self._matches(entry.message, format: .localized($0.key)) }) {
 				reached = max(reached ?? 0, milestone.progress)
 			}

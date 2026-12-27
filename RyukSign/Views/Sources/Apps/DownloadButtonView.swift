@@ -11,70 +11,27 @@ import NimbleViews
 import NimbleExtensions
 import CoreData
 
-// MARK: - Tab Selection Observer
-class TabSelectionObserver: ObservableObject {
-	static let shared = TabSelectionObserver()
-	@Published var selectedTab: TabEnum = TabBarPreferences.shared.resolvedLaunchTab
-	@Published var highlightedAppUUID: String?
-	@Published var sourcesRetapped: Bool = false
-	
-	private var highlightTimer: Timer?
-	
-	func navigateToLibraryWithHighlight(uuid: String) {
-		highlightedAppUUID = uuid
-		DispatchQueue.main.async {
-			self.selectedTab = .library
-		}
-		
-		highlightTimer?.invalidate()
-		highlightTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { _ in
-			DispatchQueue.main.async {
-				withAnimation(.easeOut(duration: 0.3)) {
-					self.highlightedAppUUID = nil
-				}
-			}
-		}
-	}
-}
-
 struct DownloadButtonView: View {
 	let app: ASRepository.App
+	let source: ASRepository
 	@ObservedObject private var downloadManager = DownloadManager.shared
 	@ObservedObject private var _updateChecker = AppUpdateChecker.shared
 
-	@State private var installedApp: InstalledAppInfo? = nil
-	@State private var isCheckingInstalled = true
-	@State private var hasAppeared = false
+	@State private var _copy: LibraryCopy?
+	@State private var _hasChecked = false
+	@State private var _hasAppeared = false
 
 	private let tabSelection = TabSelectionObserver.shared
-	
+
 	@FetchRequest(
 		entity: Signed.entity(),
 		sortDescriptors: []
 	) private var signedApps: FetchedResults<Signed>
-	
+
 	@FetchRequest(
 		entity: Imported.entity(),
 		sortDescriptors: []
 	) private var importedApps: FetchedResults<Imported>
-	
-	struct InstalledAppInfo {
-		let uuid: String
-		let name: String
-		let version: String?
-		let type: AppType
-		let sourceApp: ASRepository.App
-
-		enum AppType {
-			case signed
-			case imported
-		}
-
-		var isDowngrade: Bool {
-			guard let version, let sourceVersion = sourceApp.currentVersion else { return false }
-			return AppUpdateChecker.isNewerVersion(version, than: sourceVersion)
-		}
-	}
 
 	private var _updateCandidate: AppUpdate.Candidate? {
 		guard let url = app.currentDownloadUrl else { return nil }
@@ -84,174 +41,136 @@ struct DownloadButtonView: View {
 	}
 
 	var body: some View {
+		let download = downloadManager.download(of: app)
 		ZStack {
-			if let currentDownload = downloadManager.getDownload(by: app.currentUniqueId) {
-				DownloadProgressButton(download: currentDownload)
+			if let download {
+				DownloadProgressButton(download: download)
 					.transition(.scale.combined(with: .opacity))
-			} else if let installedApp = installedApp {
-				HStack(spacing: 8) {
-					if let candidate = _updateCandidate {
-						UpdateCapsuleButton { _updateChecker.startUpdate(candidate) }
-							.transition(.scale.combined(with: .opacity))
-					} else if installedApp.isDowngrade {
-						Button {
-							NBHaptic.tap()
-							downloadManager.startDownload(for: app)
-						} label: {
-							HStack(spacing: 4) {
-								Image(systemName: "clock.arrow.circlepath")
-									.font(.headline.bold())
-								Text("Get")
-									.lineLimit(1)
-									.font(.headline.bold())
-							}
-							.foregroundStyle(.secondary)
-							.padding(.horizontal, 20)
-							.padding(.vertical, 6)
-							.background(Color(uiColor: .quaternarySystemFill))
-							.clipShape(Capsule())
-						}
-						.buttonStyle(.borderless)
+			} else if let copy = _copy {
+				if let candidate = _updateCandidate {
+					UpdateCapsuleButton { _updateChecker.startUpdate(candidate) }
 						.transition(.scale.combined(with: .opacity))
-					} else {
-						Button {
-							tabSelection.navigateToLibraryWithHighlight(uuid: installedApp.uuid)
-						} label: {
-							Text(.localized(installedApp.type == .imported ? "Imported" : "Signed"))
-								.lineLimit(1)
-								.font(.headline.bold())
-								.foregroundStyle(.secondary)
-								.padding(.horizontal, 16)
-								.padding(.vertical, 6)
-								.background(Color(uiColor: .quaternarySystemFill))
-								.clipShape(Capsule())
-						}
-						.buttonStyle(.borderless)
-						.transition(.scale.combined(with: .opacity))
-					}
-					
-					Menu {
-						Button {
-							tabSelection.navigateToLibraryWithHighlight(uuid: installedApp.uuid)
-						} label: {
-							Label(.localized("View in Library"), systemImage: "square.grid.2x2")
-						}
-
-						Button {
-							NBHaptic.tap()
-							downloadManager.startDownload(for: app)
-						} label: {
-							Label(.localized("Download Again"), systemImage: "arrow.down.circle")
-						}
-					} label: {
-						Image(systemName: "ellipsis.circle")
-							.font(.body.bold())
-							.foregroundStyle(Color.accentColor)
-							.frame(width: 31, height: 31)
-							.background(Color(uiColor: .quaternarySystemFill))
-							.clipShape(Circle())
-					}
-					.buttonStyle(.borderless)
+				} else if AppUpdateChecker.isNewerVersion(copy.version, than: app.currentVersion ?? copy.version) {
+					_pill(.localized("Get"), systemImage: "clock.arrow.circlepath", style: .quiet, action: _download)
+				} else {
+					_libraryPill(copy)
 				}
-			} else if !isCheckingInstalled {
-				Button {
-					NBHaptic.tap()
-					downloadManager.startDownload(for: app)
-				} label: {
-					HStack(spacing: 4) {
-						Image(systemName: "arrow.down.circle")
-							.font(.headline.bold())
-						Text(.localized("Get"))
-							.lineLimit(1)
-							.font(.headline.bold())
-					}
-					.foregroundStyle(Color.accentColor)
-					.padding(.horizontal, 20)
-					.padding(.vertical, 6)
-					.background(Color(uiColor: .quaternarySystemFill))
-					.clipShape(Capsule())
-				}
-				.buttonStyle(.borderless)
-				.transition(.scale.combined(with: .opacity))
+			} else if _hasChecked {
+				_pill(.localized("Get"), systemImage: "arrow.down.circle", action: _download)
 			}
 		}
 		.onAppear {
-			checkIfInstalled()
+			_findCopy()
 			// Delay setting hasAppeared to prevent initial animation
 			DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-				hasAppeared = true
+				_hasAppeared = true
 			}
 		}
-		.onChange(of: signedApps.count) { _ in
-			checkIfInstalled()
-		}
-		.onChange(of: importedApps.count) { _ in
-			checkIfInstalled()
-		}
-		.animation(hasAppeared ? .easeInOut(duration: 0.25) : nil, value: downloadManager.getDownload(by: app.currentUniqueId) != nil)
-		.animation(hasAppeared ? .easeInOut(duration: 0.25) : nil, value: installedApp != nil)
+		.onChange(of: signedApps.count) { _ in _findCopy() }
+		.onChange(of: importedApps.count) { _ in _findCopy() }
+		.onReceive(NotificationCenter.default.publisher(for: AppOrigins.didChange).receive(on: DispatchQueue.main)) { _ in _findCopy() }
+		.animation(_hasAppeared ? .easeInOut(duration: 0.25) : nil, value: download != nil)
+		.animation(_hasAppeared ? .easeInOut(duration: 0.25) : nil, value: _copy)
 	}
-	
-	private func checkIfInstalled() {
-        isCheckingInstalled = true
 
-        let appBundleId = app.id ?? ""
-        let appNameLower = app.currentName.lowercased()
+	private func _libraryPill(_ copy: LibraryCopy) -> some View {
+		HStack(spacing: 0) {
+			Menu {
+				_libraryActions(copy)
+			} label: {
+				Text(.localized(copy.isSigned ? "Signed" : "Imported"))
+					.font(.headline.bold())
+					.fixedSize()
+					.foregroundStyle(.secondary)
+					.padding(.leading, 14)
+					.padding(.trailing, 10)
+					.padding(.vertical, 6)
+					.contentShape(Rectangle())
+			} primaryAction: {
+				NBHaptic.tap()
+				tabSelection.navigateToLibraryWithHighlight(uuid: copy.uuid)
+			}
 
-        func compareVersions(_ lhs: String?, _ rhs: String?) -> Bool {
-            guard let l = lhs, let r = rhs else { return false }
-            let lParts = l.split(separator: ".").compactMap { Int($0) }
-            let rParts = r.split(separator: ".").compactMap { Int($0) }
-            for i in 0..<max(lParts.count, rParts.count) {
-                let lv = i < lParts.count ? lParts[i] : 0
-                let rv = i < rParts.count ? rParts[i] : 0
-                if lv != rv { return lv > rv }
-            }
-            return false
-        }
+			Capsule()
+				.fill(Color(.separator))
+				.frame(width: 1, height: 16)
 
-        func identifiersMatch(_ sourceId: String, _ storedId: String?, _ originalId: String?) -> Bool {
-            if let originalId = originalId, sourceId == originalId { return true }
-            if let storedId = storedId, sourceId == storedId { return true }
-            return false
-        }
+			Menu {
+				_libraryActions(copy)
+			} label: {
+				Image(systemName: "chevron.down")
+					.font(.footnote.bold())
+					.foregroundStyle(.secondary)
+					.padding(.leading, 9)
+					.padding(.trailing, 12)
+					.frame(maxHeight: .infinity)
+					.contentShape(Rectangle())
+					.accessibilityLabel(String.localized("Options"))
+			}
+		}
+		.fixedSize()
+		.background(Color(.quaternarySystemFill), in: Capsule())
+		.buttonStyle(.plain)
+		.transition(.scale.combined(with: .opacity))
+	}
 
-        var candidates: [(uuid: String, name: String, version: String?, type: InstalledAppInfo.AppType)] = []
+	@ViewBuilder
+	private func _libraryActions(_ copy: LibraryCopy) -> some View {
+		Button(copy.downloadTitle, systemImage: "arrow.down.circle", action: _download)
+		if let versions = app.versions, versions.count > 1 {
+			Menu {
+				ForEach(Array(versions.enumerated()), id: \.offset) { _, version in
+					Button(version.version, systemImage: "arrow.down") { _download(version) }
+				}
+			} label: {
+				Label(.localized("Previous Versions"), systemImage: "square.and.arrow.down.on.square")
+			}
+		}
 
-        for s in signedApps {
-            let identifierMatch = !appBundleId.isEmpty &&
-                identifiersMatch(appBundleId, s.identifier, s.originalIdentifier)
-            let nameMatch = (s.name ?? "").lowercased() == appNameLower
+		Section {
+			if copy.isSigned {
+				Button(.localized("Open"), systemImage: "app.badge.checkmark") {
+					copy.app?.identifier.map(UIApplication.openApp(with:))
+				}
+			}
+			if !copy.isOffloaded {
+				Button(.localized("Install"), systemImage: "square.and.arrow.down") {
+					copy.app.map { InstallQueue.shared.enqueue($0) }
+				}
+				Button(.localized(copy.isSigned ? "Re-sign" : "Sign"), systemImage: "signature") {
+					copy.app.map(SourceAppActions.sign)
+				}
+			}
+		}
 
-            if identifierMatch || nameMatch {
-                candidates.append((s.uuid ?? "", s.name ?? "", s.version, .signed))
-            }
-        }
+		Section {
+			Button(.localized("View in Library"), systemImage: "square.grid.2x2") {
+				tabSelection.navigateToLibraryWithHighlight(uuid: copy.uuid)
+			}
+		}
+	}
 
-        for i in importedApps {
-            let identifierMatch = !appBundleId.isEmpty &&
-                identifiersMatch(appBundleId, i.identifier, i.originalIdentifier)
-            let nameMatch = (i.name ?? "").lowercased() == appNameLower
+	private func _pill(_ title: String, systemImage: String? = nil, style: RowPill.Style = .plain, action: @escaping () -> Void) -> some View {
+		Button {
+			NBHaptic.tap()
+			action()
+		} label: {
+			RowPill(title: title, systemImage: systemImage, style: style)
+		}
+		.buttonStyle(.borderless)
+		.transition(.scale.combined(with: .opacity))
+	}
 
-            if identifierMatch || nameMatch {
-                candidates.append((i.uuid ?? "", i.name ?? "", i.version, .imported))
-            }
-        }
+	private func _download() { _download(nil) }
 
-        if let best = candidates.max(by: { !compareVersions($0.version, $1.version) }) {
-            installedApp = InstalledAppInfo(
-                uuid: best.uuid,
-                name: best.name,
-                version: best.version,
-                type: best.type,
-                sourceApp: app
-            )
-        } else {
-            installedApp = nil
-        }
+	private func _download(_ version: ASRepository.App.Version?) {
+		SourceAppActions.download(app, from: SourcesViewModel.shared.sourceID(for: source), version: version)
+	}
 
-        isCheckingInstalled = false
-    }
+	private func _findCopy() {
+		_copy = SourceAppActions.libraryCopy(of: app)
+		_hasChecked = true
+	}
 }
 
 struct DownloadProgressButton: View {

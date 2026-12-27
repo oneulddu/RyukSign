@@ -42,6 +42,15 @@ import Foundation
 import CoreData
 import Combine
 import OSLog
+enum CertificateReminders { static func reschedule() {} }
+extension String {
+    static func localized(_ key: String, arguments: CVarArg...) -> String { String(format: key, arguments: arguments) }
+}
+enum Toast {
+    enum Duration { case sticky }
+    static func error(_ message: String, duration: Duration? = nil) {}
+    static func undo(_ message: String, restore: () -> Void, commit: () -> Void) { commit() }
+}
 extension Logger { static let misc = Logger(subsystem: "StorageCheck", category: "test") }
 struct UIImpactFeedbackGenerator {
     enum Style { case light }
@@ -165,6 +174,10 @@ func sentinel(_ relative: String) throws -> URL {
         let appFile = try sentinel("Signed/durable/App.app/keep")
         let certFile = try sentinel("Certificates/certificate/keep.p12")
         _ = Imported(context: storage.context)
+        storage.trashApps([app])
+        assert(storage.saveError != nil && !app.isDeleted)
+        assert(try Data(contentsOf: appFile) == Data("keep".utf8))
+        _ = Imported(context: storage.context)
         storage.deleteApps([app])
         assert(!storage.context.hasChanges)
         assert(try Data(contentsOf: appFile) == Data("keep".utf8))
@@ -187,6 +200,10 @@ func sentinel(_ relative: String) throws -> URL {
         PremiumAuthority.storage = DiskRegistry()
         PremiumAuthority.installationFile = testRoot.appendingPathComponent("install/id")
         try AuthorityCheck.grant(sourceURL,identifier:"source")
+        try AuthorityCheck.ordinary(URL(string:"https://ordinary.test/list")!, id:"ordinary-trash")
+        storage.trashSources(try storage.context.fetch(AltSource.fetchRequest()))
+        assert(!storage.sourceExists("ordinary-trash") && storage.sourceExists("source"))
+        assert(PremiumAuthority.contains(sourceURL))
         _ = Imported(context: storage.context)
         do { try storage.deleteSource(for: source); fatalError("invalid deletion saved") } catch {}
         assert(PremiumAuthority.contains(sourceURL) && storage.sourceExists("source"))
@@ -246,6 +263,9 @@ func sentinel(_ relative: String) throws -> URL {
 }
 '''
 program = program.replace("assert(try ", "assert(try! ")
+program += "\n" + source("Storage+Trash.swift") + "\n"
+program += (root / "RyukSign/Utilities/Trash.swift").read_text().replace("URL.applicationSupportDirectory", "testRoot")
+program += "\nenum RyukSignAPI {\n" + declaration((root / "RyukSign/Utilities/RyukSignAPI.swift").read_text(), "static func isPremiumSource(") + "\n}\n"
 backup = (root/'RyukSign/Backend/Observable/BackupManager.swift').read_text()
 program += '\n' + github_repository_parser()
 program += '\n' + source('SourceClassification.swift') + '\nenum BackupPolicy {\n' + declaration(backup,'static func exportableSources(') + '\n}\n'

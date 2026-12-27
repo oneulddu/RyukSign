@@ -70,6 +70,7 @@ final class Download {
  let lifecycle = NSRecursiveLock(), isCancelled = false
  let acquisition: PublicAcquisition? = PublicAcquisition(), completedAssetPath: [URL]? = nil
  let origin = AppOrigin(source: "fixture-source")
+ var libraryOrigin: AppOrigin { origin }
 }
 final class AppOrigins: @unchecked Sendable {
  static let shared = AppOrigins()

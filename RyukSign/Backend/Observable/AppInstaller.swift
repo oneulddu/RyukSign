@@ -24,7 +24,10 @@ final class AppInstaller: ObservableObject {
 	@Published var fallbackPage: URL?
 
 	private let _isSharing: Bool
-	private let _installationMethod = UserDefaults.standard.integer(forKey: "Feather.installationMethod")
+	@Published private(set) var isAwaitingVPN = false
+	private var _installationMethod = UserDefaults.standard.integer(forKey: "Feather.installationMethod")
+	private var _runTask: Task<Void, Never>?
+	private var _progressObserver: AnyCancellable?
 	private let _serverMethod = UserDefaults.standard.integer(forKey: "Feather.serverMethod")
 	private let _useShareSheet = UserDefaults.standard.bool(forKey: "Feather.useShareSheetForArchiving")
 
@@ -57,7 +60,7 @@ final class AppInstaller: ObservableObject {
 		if let _declineObserver { NotificationCenter.default.removeObserver(_declineObserver) }
 	}
 
-	func start(completion: @escaping (Result<Outcome, Error>) -> Void) {
+	func start(remaining: Int = 1, completion: @escaping (Result<Outcome, Error>) -> Void) {
 		guard _completion == nil, !_hasFinished else { return }
 		_completion = completion
 
@@ -70,7 +73,13 @@ final class AppInstaller: ObservableObject {
 			.receive(on: DispatchQueue.main)
 			.sink { [weak self] in self?._handle($0) }
 
-		Task { await _run() }
+		if !_isSharing {
+			JobActivity.shared.begin(.installing, app.name ?? .localized("Unknown"), remaining: remaining)
+			_progressObserver = viewModel.objectWillChange
+				.throttle(for: 1, scheduler: RunLoop.main, latest: true)
+				.sink { [viewModel] in JobActivity.shared.updateInstall(viewModel.overallProgress) }
+		}
+		_runTask = Task { await _run() }
 	}
 
 	func stop() {
@@ -86,6 +95,9 @@ final class AppInstaller: ObservableObject {
 	}
 
 	private func _release() {
+		_progressObserver = nil
+		_runTask?.cancel()
+		_runTask = nil
 		_packageTask?.cancel()
 		_packageTask = nil
 		_server = nil
@@ -115,14 +127,59 @@ final class AppInstaller: ObservableObject {
 
 			switch _installationMethod {
 			case 1:
-				try await InstallationProxy(viewModel: viewModel)
-					.install(at: package.url, suspend: app.identifier == Bundle.main.bundleIdentifier!)
+				if try await _connect() {
+					try await BuiltInTunnel.shared.keepingAwake {
+						try await InstallationProxy(viewModel: viewModel)
+							.install(at: package.url, suspend: app.identifier == Bundle.main.bundleIdentifier!)
+					}
+				} else {
+					try _switchToServer()
+					await _serveForOTA(package)
+				}
 			default:
 				await _serveForOTA(package)
 			}
 		} catch {
 			_progressTask?.cancel()
 			_finish(.failure(error))
+		}
+	}
+
+	private func _switchToServer() throws {
+		guard LoopbackVPN.usesServerOnMobileData, app.identifier != Bundle.main.bundleIdentifier else {
+			throw Self.error(LoopbackVPN.mobileDataMessage)
+		}
+		Toast.info(.localized("IDevice installs need Wi-Fi, using Server instead"), systemImage: "antenna.radiowaves.left.and.right")
+		_installationMethod = 0
+		viewModel.isIDevice = false
+		_server = try ServerInstaller(app: app, viewModel: viewModel)
+	}
+
+	private func _connect() async throws -> Bool {
+		let isDirect = InstallConnection.current == .direct
+		let hasVPN = isDirect ? false : await _awaitLoopbackVPN()
+		let isBlocked = await LoopbackVPN.isBlockedOnMobileData()
+		try Task.checkCancellation()
+		if isBlocked { return false }
+		if isDirect {
+			try await InstallConnection.connectDirectly()
+		} else if !hasVPN {
+			throw Self.error(LoopbackVPN.notConnectedMessage)
+		}
+		return true
+	}
+
+	private func _awaitLoopbackVPN() async -> Bool {
+		guard LoopbackVPN.shouldAutoConnect else { return true }
+		isAwaitingVPN = true
+		defer { isAwaitingVPN = false }
+		return await LoopbackVPN.ensureConnected()
+	}
+
+	var isAwaitingPrompt: Bool {
+		switch viewModel.status {
+		case .ready, .sendingManifest: true
+		default: false
 		}
 	}
 
@@ -297,6 +354,9 @@ final class AppInstaller: ObservableObject {
 		}
 
 		let completion = _completion
+		if case .success(.installed) = result {
+			InstallHistory.shared.record(app, .installed)
+		}
 		_completion = nil
 		_release()
 		completion?(result)
@@ -358,7 +418,7 @@ final class AppInstaller: ObservableObject {
 					endReason = "never started"
 				} else if hasStarted, now.timeIntervalSince(lastChange) > stallLimit {
 					endReason = "progress stuck at \(raw) for \(Int(stallLimit))s"
-				} else if now >= nextStateCheck {
+				} else if !(now < nextStateCheck) {
 					// Tiny apps can finish between samples, and iOS doesn't always reset progress afterwards.
 					nextStateCheck = now.addingTimeInterval(1)
 					if let current = InstalledAppState.current(for: bundleID), current != before {

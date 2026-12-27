@@ -30,7 +30,7 @@ extension StorageCategory {
 		case .signed: "checkmark.seal"
 		case .imported: "square.and.arrow.down"
 		case .archives: "archivebox"
-		case .tweaks: "wrench.and.screwdriver"
+		case .tweaks: TabEnum.tweaks.icon
 		case .certificates: "lock.doc"
 		case .caches: "photo.stack"
 		case .logs: "text.alignleft"
@@ -87,7 +87,7 @@ struct StorageView: View {
 					}
 				}
 			} else {
-				_scanning
+				StorageSkeletonSection()
 			}
 
 			_cleanup
@@ -101,19 +101,6 @@ struct StorageView: View {
 // MARK: - View extension
 @MainActor
 private extension StorageView {
-	var _scanning: some View {
-		Section {
-			HStack(spacing: 10) {
-				ProgressView()
-				Text(.localized("Calculating…"))
-					.foregroundStyle(.secondary)
-			}
-			.frame(maxWidth: .infinity, alignment: .center)
-			.padding(.vertical, 12)
-			.listRowBackground(Color.clear)
-		}
-	}
-
 	@ViewBuilder
 	func _row(_ usage: StorageUsage) -> some View {
 		if usage.category.isBrowsable, usage.count > 0 {
@@ -127,32 +114,40 @@ private extension StorageView {
 
 	var _cleanup: some View {
 		Section {
-			if let report = _manager.report {
-				Button(role: .destructive) {
-					DestructiveConfirm.present(
-						title: .localized("Free Up Space"),
-						message: .localized("Clears caches, logs, temp files and leftovers. Your apps, tweaks and certificates stay.")
-					) {
-						_clear()
-					}
-				} label: {
-					HStack {
-						Label(.localized("Free Up Space"), systemImage: "trash")
-						Spacer()
-						if _isClearing {
-							ProgressView()
-						} else {
-							Text(report.reclaimable.formattedFileSize)
-								.foregroundStyle(.secondary)
-						}
+			Button(role: .destructive) {
+				Confirmation.freeUpSpace.ask(
+					.localized("Free Up Space"),
+					message: .localized("Clears caches, logs, temp files and leftovers. Your apps, tweaks and certificates stay."),
+					button: .localized("Free Up Space")
+				) {
+					_clear()
+				}
+			} label: {
+				HStack {
+					Label(.localized("Free Up Space"), systemImage: "trash")
+					Spacer()
+					if let report = _manager.report, !_isClearing {
+						Text(report.reclaimable.formattedFileSize)
+							.foregroundColor(.secondary)
+					} else {
+						ProgressView()
 					}
 				}
-				.disabled(report.reclaimable == 0)
 			}
+			.settingsAnchor(.localized("Free Up Space"))
+			.disabled((_manager.report?.reclaimable ?? 0) == 0)
 
 			NavigationLink(destination: AutoCleanupView()) {
-				Label(.localized("Automatic Cleanup"), systemImage: "sparkles")
+				Label {
+					HStack(spacing: 8) {
+						Text(.localized("Automatic Cleanup"))
+						NewTag(.storage)
+					}
+				} icon: {
+					Image(systemName: "sparkles")
+				}
 			}
+			.settingsAnchor(.localized("Automatic Cleanup"))
 		} footer: {
 			Text(.localized("Signing keeps the imported copy too, so an app you signed is stored twice. Delete the import if you won't sign it again."))
 		}
@@ -198,6 +193,24 @@ struct StorageRowLabel: View {
 	}
 }
 
+// MARK: - View: skeleton
+private struct StorageSkeletonSection: View {
+	@State private var _pulse = false
+
+	var body: some View {
+		Section {
+			ForEach(StorageCategory.allCases.prefix(5)) { category in
+				StorageRowLabel(usage: StorageUsage(category: category, size: 0, count: 1))
+			}
+		}
+		.redacted(reason: .placeholder)
+		.opacity(_pulse ? 0.5 : 1)
+		.animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: _pulse)
+		.onAppear { _pulse = true }
+		.accessibilityHidden(true)
+	}
+}
+
 // MARK: - View: usage bar
 struct StorageUsageBar: View {
 	let report: StorageReport?
@@ -205,9 +218,10 @@ struct StorageUsageBar: View {
 	var body: some View {
 		VStack(alignment: .leading, spacing: 10) {
 			HStack(alignment: .firstTextBaseline) {
-				Text(report?.total.formattedFileSize ?? "—")
+				Text(verbatim: (report?.total ?? 0).formattedFileSize)
 					.font(.system(size: 30, weight: .semibold, design: .rounded))
 					.contentTransition(.numericText())
+					.redacted(reason: report == nil ? .placeholder : [])
 				Text(.localized("used by RyukSign"))
 					.font(.subheadline)
 					.foregroundStyle(.secondary)
@@ -215,11 +229,10 @@ struct StorageUsageBar: View {
 
 			_bar
 
-			if let report {
-				Text(verbatim: .localized("%@ free on device", arguments: report.deviceFree.formattedFileSize))
-					.font(.caption)
-					.foregroundStyle(.secondary)
-			}
+			Text(verbatim: .localized("%@ free on device", arguments: (report?.deviceFree ?? 0).formattedFileSize))
+				.font(.caption)
+				.foregroundStyle(.secondary)
+				.redacted(reason: report == nil ? .placeholder : [])
 		}
 		.animation(.snappy, value: report?.total)
 	}

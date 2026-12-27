@@ -36,10 +36,15 @@
 		func snapshot() -> UpdatesEnvelope? { UpdatesEntry(date:Date(),display:.live).snapshot }
 		let pub = Imported(UUID().uuidString, "test.app", "1"), restricted = Signed(UUID().uuidString, "test.app", "95")
 		pub.name = "Local Name"; restricted.name = "Secret Library"
-		let origin = AppOrigin(source: "A", appID: "test.app", name: title, version: "1")
+		await controller.coldLaunch()
+		let expected = ImportExpectation(bundleIdentifier: "test.app", shortVersion: "1")
+		let download = Download(url: asset, origin: AppOrigin(source: "A", appID: "test.app", name: title, version: "1"), expectation: expected)
+		let origin = download.libraryOrigin!
 		AppOrigins.shared.set(origin, for: pub.uuid!)
 		AppOrigins.shared.set(.init(source: "Private", appID: "test.app", name: "Secret Library", version: "95"), for: restricted.uuid!)
-		let proof = PublicAcquisition(source: PublicSourceID(a)!, origin: origin, asset: asset, catalogPath: [a.sourceURL!], assetPath:[asset,asset])
+		guard let proof = PublicCatalog.acquisition(first.apps[0], url: asset, version: "1", expectation: expected)?.completed(with: [asset, asset]) else {
+			fatalError("anonymous download did not receive an import witness")
+		}
 		PublicAcquisition.record(proof, for: pub.uuid!)
 		let witnessPath = PublicationFiles.directory.appendingPathComponent("Acquisitions").appendingPathComponent(pub.uuid!)
 		let excludedWitness = try witnessPath.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
@@ -345,8 +350,15 @@
 		let ca = OnDeviceTrust()
 		ca.check(method: 1, enabled: true); ca.installProfile(method: 1, enabled: true)
 		check(!LocalCertificate.prepared && !LocalCertificateProfileServer.opened, "semi local did not prepare CA")
-		ca.check(method: 0, enabled: true); ca.installProfile(method: 0, enabled: true)
-		check(LocalCertificateProfileServer.opened && !ca.trusted, "profile is not trust")
+		for existing in [false, true] {
+			if existing { Fixture.defaults.set(false, forKey: LocalCertificate.enabledKey) }
+			let method = Fixture.defaults.integer(forKey: "Feather.serverMethod")
+			LocalCertificate.prepared = false
+			LocalCertificateProfileServer.opened = false
+			ca.check(method: method, enabled: LocalCertificate.isEnabled)
+			ca.installProfile(method: method, enabled: LocalCertificate.isEnabled)
+			check(LocalCertificate.prepared && LocalCertificateProfileServer.opened && !ca.trusted, "Fully Local setup without service: profile is not trust")
+		}
 		LocalCertificate.isTrusted = true; ca.check(method: 0, enabled: true)
 		check(ca.trusted, "return from Settings rechecks actual trust")
 		let file = UpdatesEnvelope.file!, now = Date()

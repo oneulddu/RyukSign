@@ -23,23 +23,17 @@ enum FR {
 		completion: @escaping (Result<AppInfoPresentable, Error>) -> Void
 	) -> Task<Void, Never> {
 		Task.detached {
-			let handler = AppFileHandler(file: ipa, policy: policy, download: download)
-			
 			do {
-				try Task.checkCancellation()
-				try await handler.copy()
-				try Task.checkCancellation()
-				try await handler.extract()
-				try Task.checkCancellation()
-				try await handler.move()
-				try Task.checkCancellation()
-				let app = try await handler.register(replaceOlderEligible: replaceOlderEligible)
-				try? await handler.clean()
+				let app: AppInfoPresentable
+				if policy == .userImport, download?.expectation == nil, ipa.pathExtension.lowercased() == "zip", ZipListing.wrapsApps(ipa) {
+					app = try await _importWrappedPackages(ipa, download: download)
+				} else {
+					app = try await _importPackage(ipa, policy: policy, download: download, replaceOlderEligible: replaceOlderEligible)
+				}
 				await MainActor.run {
 					completion(.success(app))
 				}
 			} catch {
-				try? await handler.clean()
 				await MainActor.run {
 					if let notice = error as? VerificationNotice {
 						let presented = VerificationWarningView.present(notice)
@@ -51,6 +45,46 @@ enum FR {
 		}
 	}
 	
+	private static func _importPackage(_ ipa: URL, policy: ArchiveImportPolicy, download: Download?, replaceOlderEligible: Bool) async throws -> AppInfoPresentable {
+		let handler = AppFileHandler(file: ipa, policy: policy, download: download)
+		do {
+			try Task.checkCancellation()
+			try await handler.copy()
+			try Task.checkCancellation()
+			try await handler.extract()
+			try Task.checkCancellation()
+			try await handler.move()
+			try Task.checkCancellation()
+			let app = try await handler.register(replaceOlderEligible: replaceOlderEligible)
+			try? await handler.clean()
+			return app
+		} catch {
+			try? await handler.clean()
+			throw error
+		}
+	}
+
+	private static func _importWrappedPackages(_ zip: URL, download: Download?) async throws -> AppInfoPresentable {
+		let fm = FileManager.default
+		let work = fm.uniqueTemporaryDirectory("FeatherZipExtract")
+		try fm.createDirectoryIfNeeded(at: work)
+		defer { try? fm.removeItem(at: work) }
+		try await AppArchiver.unzip(zip, to: work)
+		let entries = fm.enumerator(at: work, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+		let packages = (entries?.allObjects as? [URL] ?? []).filter { url in
+			guard ZipListing.isApp(url), let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+			return attributes.isRegularFile == true && attributes.isSymbolicLink != true
+		}.sorted { $0.path < $1.path }
+		guard let first = packages.first else { throw CocoaError(.fileReadCorruptFile) }
+		let app = try await _importPackage(first, policy: .userImport, download: download, replaceOlderEligible: false)
+		for package in packages.dropFirst() {
+			try Task.checkCancellation()
+			guard download?.isCancelled != true else { throw CancellationError() }
+			_ = try await _importPackage(package, policy: .userImport, download: nil, replaceOlderEligible: true)
+		}
+		return app
+	}
+
 	static func signPackageFile(
 		_ app: AppInfoPresentable,
 		using options: Options,
@@ -69,6 +103,7 @@ enum FR {
 		icon: UIImage?,
 		certificate: CertificatePair?,
 		replacesScratchInput: Bool = false,
+		escapeReview: EscapeScanGate.Review = .ask,
 		isCancelled: () -> Bool,
 		onSigned: (Signed) -> Void = { _ in }
 	) async -> Result<Signed, Error> {
@@ -93,7 +128,7 @@ enum FR {
 		keepAlive.start()
 		defer { keepAlive.stop() }
 
-		let handler = SigningHandler(app: app, options: options)
+		let handler = SigningHandler(app: app, options: options, escapeReview: escapeReview)
 		handler.appCertificate = options.signingOption == .default ? certificate : nil
 		handler.appIcon = icon
 
@@ -113,6 +148,7 @@ enum FR {
 			handler.commitDurableOutput(signed)
 		}
 		onSigned(signed)
+		InstallHistory.shared.record(signed, .signed)
 		log.success(.localized("Signed successfully"))
 		return .success(signed)
 	}
@@ -166,64 +202,23 @@ enum FR {
 		return true
 	}
 	
-	static func movePairing(_ url: URL) {
-		let fileManager = FileManager.default
-		let dest = URL.documentsDirectory.appendingPathComponent("pairingFile.plist")
-		
-		try? fileManager.removeFileIfNeeded(at: dest)
-		
-		try? fileManager.copyItem(at: url, to: dest)
-		
-		HeartbeatManager.shared.start(true)
-	}
-	
-	static func downloadSSLCertificates(completion: @escaping (Bool) -> Void) {
-		let generator = UINotificationFeedbackGenerator()
-		generator.prepare()
-
-		_fetchSSLCertificates { success in
-			if success { generator.notificationOccurred(.success) }
-			completion(success)
+	static func importPairing(_ url: URL) {
+		do {
+			let works = try HeartbeatManager.importPairing(Data(contentsOf: url))
+			guard InstallConnection.current == .direct ? works.direct : works.vpn else {
+				return Toast.error(.localized("This pairing file doesn't work with this connection"))
+			}
+			HeartbeatManager.shared.start(true)
+			Toast.success(.localized("Pairing file imported"))
+		} catch {
+			Toast.error(error.localizedDescription)
 		}
 	}
 
-	static func refreshSSLCertificatesIfStale() {
-		DispatchQueue.global(qos: .utility).async {
-			let checkedAt = UserDefaults.standard.object(forKey: _sslCheckedKey) as? Date ?? .distantPast
-			let expiry = ServerInstaller.certificatePair().map { ServerInstaller.certificateExpiry($0.crt) } ?? .distantPast
-			guard
-				Date().timeIntervalSince(checkedAt) > 24 * 60 * 60
-				|| expiry < Date().addingTimeInterval(14 * 24 * 60 * 60)
-			else {
-				return
-			}
-
-			_fetchSSLCertificates { success in
-				if !success { FileLogger.error("SSL certificate refresh failed", category: "install") }
-			}
-		}
-	}
-
-	private static let _sslCheckedKey = "RyukSign.sslCheckedAt"
-
-	private static func _fetchSSLCertificates(completion: @escaping (Bool) -> Void) {
-		NBFetchService().fetch(from: "https://ryuksign-install.ryuksign.workers.dev/pack.json") { (result: Result<ServerView.ServerPackModel, Error>) in
-			guard
-				case .success(let pack) = result,
-				ServerInstaller.certificateExpiry(pem: pack.cert) > Date()
-			else {
-				completion(false)
-				return
-			}
-
-			do {
-				try FileManager.forceWrite(content: pack.key, to: "server.pem")
-				try FileManager.forceWrite(content: [pack.cert, pack.ca].joined(separator: "\n"), to: "server.crt")
-				try FileManager.forceWrite(content: pack.info.domains.commonName, to: "commonName.txt")
-				UserDefaults.standard.set(Date(), forKey: _sslCheckedKey)
-				completion(true)
-			} catch {
-				completion(false)
+	@MainActor static func importAppsFromFiles() {
+		DocumentPicker.open([.ipa, .tipa, .zip], multiple: true, folder: .apps) { urls in
+			for url in urls {
+				_ = DownloadManager.shared.startArchive(from: url, id: "FeatherManualDownload_\(UUID().uuidString)")
 			}
 		}
 	}
@@ -231,6 +226,7 @@ enum FR {
 	@MainActor static func handleSource(
 		_ urlString: String,
 		showAlerts: Bool = true,
+		userAgent: String? = nil,
 		allowGitHubRepository: Bool = true,
 		completion: @escaping (Result<String, Error>) -> Void
 	) {
@@ -249,7 +245,9 @@ enum FR {
 				return
 			}
 			guard let url = URL(string: input), url.scheme != nil else { throw RepositoryError.invalidURL }
-			let requests = try SourcesViewModel.sourceRequests(url)
+			var requests = try SourcesViewModel.sourceRequests(url)
+			let userAgent = UserAgentSettings.validated(userAgent)
+			if let agent = userAgent ?? UserAgentSettings.value(forSource: nil) { requests.setUserAgent(agent) }
 			Task {
 				do {
 					let repository = try await requests.fetch(ASRepository.self).value
@@ -260,7 +258,10 @@ enum FR {
 					guard !Storage.shared.sourceExists(id) else { throw RepositoryError.alreadyAdded }
 					Storage.shared.addSource(url, repository: repository, id: id) { error in
 						if let error { finish(.failure(error)) }
-						else { finish(.success(repository.name ?? url.absoluteString)) }
+						else {
+							if let userAgent { UserAgentSettings.shared.setOverride(userAgent, for: id) }
+							finish(.success(repository.name ?? url.absoluteString))
+						}
 					}
 				} catch {
 					finish(.failure(error))

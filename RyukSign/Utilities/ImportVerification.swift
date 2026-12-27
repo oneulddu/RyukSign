@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-struct ImportExpectation: Equatable, Sendable {
+struct ImportExpectation: Hashable, Codable, Sendable {
 	var bundleIdentifier: String?
 	var shortVersion: String?
 	var buildVersion: String?

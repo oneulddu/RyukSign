@@ -21,6 +21,9 @@ import Foundation
 import Security
 import OSLog
 public struct Color: Codable, Hashable, Sendable {}
+extension String {
+ static func localized(_ value: String, arguments: CVarArg...) -> String { String(format: value, arguments: arguments) }
+}
 enum Keychain {
  static var items: [String: [String: Any]] = [:]
  static func key(_ query: CFDictionary) -> String {
@@ -164,9 +167,11 @@ struct PublicCatalog {
  func verifies(_ row: AltSource, repository: ASRepository, path: [URL]) -> Bool {
   path.first == row.sourceURL && publicPath(path)
  }
- static func acquisition(_ app: ASRepository.App, url: URL, version: String?) -> PublicAcquisition? { nil }
+ static func acquisition(_ app: ASRepository.App, url: URL, version: String?, expectation: ImportExpectation?) -> PublicAcquisition? { nil }
 }
 final class Download {
+ var iconURL:URL?
+ var isPausedByUser = false, canPause = true
  var acquisition:PublicAcquisition?
  var assetTrace:CatalogRedirectTrace?, completedAssetPath:[URL]?
  let lifecycle = NSRecursiveLock(), resumeID = UUID()
@@ -196,6 +201,17 @@ final class AssetChallengeSender:NSObject, URLAuthenticationChallengeSender {
  func cancel(_ challenge:URLAuthenticationChallenge) {}
 }
 enum DownloadManager {static let shared = DelegateBoundary()}
+enum DownloadAlert {case problem}
+struct AppOffload {
+ static let shared = Self()
+ func prune(keeping ids:Set<String>) {}
+}
+struct UserAgentSettings {
+ static let shared = Self()
+ static func validated(_ value:String?) -> String? { value }
+ static func value(forSource id:String?) -> String? { nil }
+ func setOverride(_ value:String?, for id:String) {}
+}
 enum ComputeClock {
  static let lock = NSLock()
  static var armed: Wire.Gate?
@@ -875,12 +891,13 @@ def test_github_gitlab_auth(mutate=False, denial_mutation=None, asset_mutation=N
                 "enum BackupPolicy {\n" + backup[backup.index("private static let _settingPrefixes"):backup.index("func availableComponents(")] + "\n}",
                 "extension Download {\n" + declaration(production("RyukSign/Backend/Observable/Download.swift"), "func recordAssetHop(") + "\n}",
                 "final class DelegateBoundary:NSObject,URLSessionDownloadDelegate,@unchecked Sendable { let owner = Download()\n"
+                "enum Outcome {case failed}; func record(_ download:Download,outcome:Outcome,error:Error?){}; func adopt(_ task:URLSessionDownloadTask)->Download? {nil}\n"
                 "lazy var _foregroundSession = URLSession(configuration:Wire.configuration,delegate:self,delegateQueue:.main)\n"
                 "var _backgroundSession:URLSession { _foregroundSession }; var isAppInBackground=false, downloadActivity:Int?; var finishedDownloadingIDs=Set<String>(); lazy var downloads=[owner]\n"
                 "let objectWillChange=ObservableObjectPublisher(); var allActivityDownloads=[String:Int]();func endLiveActivity(){};func releaseKeepAliveIfIdle(){};func endImport(for d:Download){}\n"
                 "let resumeStore=DownloadResumeStore(caches:URL(fileURLWithPath:CommandLine.arguments[1]),documents:URL(fileURLWithPath:CommandLine.arguments[1]))\n"
                 "var terminal: ((Data?)->Void)?; func handlePackageFile(url:URL,dl:Download)throws {terminal?(try Data(contentsOf:url))}\n"
-                "func forceNextProgressUpdate(){};func updateLiveActivity(activeDownloads:[Download]){};func sendCompletionNotification(for d:Download,status:String){}\n"
+                "func forceNextProgressUpdate(){};func updateLiveActivity(activeDownloads:[Download]){};func sendCompletionNotification(for d:Download,status:String,alert:DownloadAlert){}\n"
                 "func getDownloadTask(by task:URLSessionDownloadTask) -> Download? {owner.task === task ? owner:nil}\n"
                 "var altStarts=[URL](), altPrivate=[Bool]();func startDownload(_ download:Download,privateSource:Bool,acquisition:PublicAcquisition?,matches:(Download)->Bool)->Download {altStarts.append(download.url);altPrivate.append(privateSource);return download}\n"
                 "func startProgressTimer(){}\n"
@@ -895,6 +912,7 @@ def test_github_gitlab_auth(mutate=False, denial_mutation=None, asset_mutation=N
                 + "\n" + declaration(manager,"func cancelDownload(") + "\n" + declaration(manager,"@MainActor func startGitHubDownload(")
                 + "\n" + declaration(manager,"func pauseDownload(") + "\n" + declaration(manager,"func saveResumeData(")
                 + "\n" + declaration(manager,"func resumeDownload(")
+                + "\n" + declaration(manager,"private static func _versionSuffix(")
                 + "\n@MainActor " + declaration(manager[manager.index("// MARK: - Source Apps"):],"func startDownload(")
                 + "\n" + declaration(delegates,"func pauseForNetworkError(") + "\n}",
                 "struct ResumeManager { let resumeStore: DownloadResumeStore\n"

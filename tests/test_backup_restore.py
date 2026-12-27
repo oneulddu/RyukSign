@@ -24,7 +24,7 @@ extension String {
     static func localized(_ value: String, arguments: CVarArg...) -> String { String(format:value,arguments:arguments) }
 }
 ''' + (root / "RyukSign/Backend/Storage/SourceClassification.swift").read_text() + "\n" + github_repository_parser() + '\n' + (root / "RyukSign/Backend/GitHub/SourceURLPolicy.swift").read_text() + "\n" + declaration(
-    (root / "RyukSign/Backend/Storage/AppOrigins.swift").read_text(), "struct AppOrigin:") + r'''
+    (root / "RyukSign/Backend/Storage/AppOrigins.swift").read_text(), "struct AppOrigin:") + "\n" + declaration(production("RyukSign/Utilities/ImportVerification.swift"), "struct ImportExpectation:") + r'''
 var library = URL(fileURLWithPath: "/unused")
 struct AltSource { var sourceURL: URL?; var identifier: String?; var name: String?; var iconURL: URL?; var provenance:String? = "ordinary" }
 enum RyukSignAPI { static func isPremiumSource(_ url: URL) -> Bool { url.host == "premium.example" } }
@@ -78,8 +78,11 @@ final class UserDefaults {
     func dictionaryRepresentation()->[String:Any] {registered.merging(saved) { _, saved in saved }}
     func persistentDomain(forName name:String)->[String:Any]? {saved}
     func object(forKey key:String)->Any? {saved[key]}
+    func string(forKey key:String)->String? {saved[key] as? String}
+    func bool(forKey key:String)->Bool {saved[key] as? Bool ?? false}
+    func data(forKey key:String)->Data? {saved[key] as? Data}
     func stringArray(forKey key:String)->[String]? {saved[key] as? [String]}
-    func set(_ value: Any, forKey: String) { writes += 1; saved[forKey] = value }
+    func set(_ value: Any?, forKey: String) { writes += 1; saved[forKey] = value }
 }
 struct TweakFolder: Codable { let id:UUID; let name:String }
 struct TweakComponent: Codable { let fileName:String; let fileSize:Int64 }
@@ -143,7 +146,7 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
  var pins:[String:AppOrigin] = [:], updates = [1], libraryKeys = Set<String>(), _task:Task<Void,Never>?
  var _byLibraryUUID = [String:Int](), _githubByUUID = [String:Int](), _githubKeys = [String:String]()
  let _trigger = PassthroughSubject<Void,Never>()
-''' + declaration(checker,"static func persistedPins(") + "\n" + declaration(checker,"func reloadPreferences(") + "\n" + checker[checker.index("struct SourceSnapshot:"):] + "\n" + declaration((root / 'RyukSign/Backend/GitHub/PremiumOrigin.swift').read_text(),'struct PremiumOrigin:') + '\n' + declaration((root / 'RyukSign/Backend/GitHub/PremiumOrigin.swift').read_text(),'enum SourceProvenance:') + '\n' + (root/'RyukSign/Backend/Observable/SourceFavorites.swift').read_text() + r'''
+''' + declaration(checker,"static func persistedPins(") + "\n" + declaration(checker,"func reloadPreferences(") + "\n" + checker[checker.index("struct SourceSnapshot:"):] + "\n" + declaration((root / 'RyukSign/Backend/GitHub/PremiumOrigin.swift').read_text(),'struct PremiumOrigin:') + '\n' + declaration((root / 'RyukSign/Backend/GitHub/PremiumOrigin.swift').read_text(),'enum SourceProvenance:') + '\n' + (root/'RyukSign/Backend/Observable/SourceCollections.swift').read_text().split('// MARK: Apps')[0].replace('import AltSourceKit', 'import Combine') + '}\n' + r'''
 @main struct Check {
     static func main() async throws {
         let fm = FileManager.default
@@ -306,11 +309,12 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
         assert(Set(visible.map(\.identifier)) == ["ordinary","different","v6-icon"] && visible.allSatisfy {$0.iconURL == nil},
                "canonical legacy endpoint escaped via manifest")
         UserDefaults.standard.saved = [:]
-        SourceFavorites.shared.toggle(verified)
-        SourceFavorites.shared.toggle(ordinary)
+        SourceCollections.shared.toggleFavorite(verified)
+        SourceCollections.shared.toggleFavorite(ordinary)
         let protected = [verifiedID,"legacy","legacy-alias",variant.absoluteString,unknownID,"https://premium.example/other"] + malformed
         let clean = AppOrigin(source:"ordinary",appID:"app",name:nil,version:nil)
         var pins = ["safe":clean,variant.absoluteString:clean]
+        pins["unattributed"] = AppOrigin(source:nil,appID:"app",name:nil,version:nil)
         for (i,id) in protected.enumerated() {pins["blocked-\(i)"] = AppOrigin(source:id,appID:"app",name:nil,version:nil)}
         let preferences: [String:Any] = [
             "RyukSign.notifyFutureFlag":true,"RyukSign.notifyAppUpdates":true,"RyukSign.notifySourceNews":true,"RyukSign.onboarding.state":"complete",

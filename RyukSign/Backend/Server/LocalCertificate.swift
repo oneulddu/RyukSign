@@ -15,7 +15,11 @@ enum LocalCertificate {
 	static let host = "ryuksign.localhost"
 
 	static var isEnabled: Bool {
-		UserDefaults.standard.bool(forKey: enabledKey)
+		usesOnDevice(UserDefaults.standard.bool(forKey: enabledKey))
+	}
+
+	static func usesOnDevice(_ preference: Bool) -> Bool {
+		!InstallService.isAvailable || preference
 	}
 
 	static var chainURL: URL { _directory.appendingPathComponent("server.crt") }

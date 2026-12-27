@@ -45,6 +45,7 @@ import Foundation
 import CoreData
 import Combine
 import OSLog
+enum CertificateReminders { static func reschedule() {} }
 extension Logger { static let misc = Logger(subsystem: "CertificatePersistence", category: "test") }
 struct UIImpactFeedbackGenerator {
     enum Style { case light }; init(style: Style) {}; func impactOccurred() {}

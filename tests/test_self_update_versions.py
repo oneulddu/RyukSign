@@ -29,7 +29,7 @@ struct Bundle {
 extension String { static func localized(_ key: String) -> String { key } }
 ''' + section("struct SelfUpdateRelease:", "final class SelfUpdateManager:") + '''
 final class SelfUpdateManager: NSObject {
-''' + section("@Published private(set) var latest:", "private var _downloadContinuation").replace("@Published ", "") + section(
+''' + section("@Published private(set) var latest:", "private var _flow:").replace("@Published ", "") + section(
     "private let now:", "var certIndex:"
 ) + section("var ignoredVersions:", "func resolvedCertificate") + section(
     "func ignore(", "// MARK: - Install"

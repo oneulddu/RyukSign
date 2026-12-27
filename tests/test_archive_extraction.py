@@ -886,7 +886,8 @@ final class CommitProgress: Progress, @unchecked Sendable {
     handler = (root / 'RyukSign/Utilities/Handlers/AppFileHandler.swift').read_text()
     flow.write_text('import Foundation\nimport OSLog\nimport ZIPFoundation\n' + declaration(handler, 'final class AppFileHandler:') +
         '\n' + declaration(handler, 'struct ImportError:') + '\nenum FR {\n@discardableResult ' + declaration(
-        (root / 'RyukSign/Utilities/FR.swift').read_text(), 'static func handlePackageFile(') + '\n}\n'
+        (root / 'RyukSign/Utilities/FR.swift').read_text(), 'static func handlePackageFile(') + '\n' +
+        declaration((root / 'RyukSign/Utilities/FR.swift').read_text(), 'private static func _importPackage(') + '\n}\n'
         + 'func shareIPA(_ url: URL) { let ext = url.pathExtension.lowercased()\n' + share + '\n}'
         + '\nextension DownloadManager {\n' + declaration(manager,'func startArchive(') + '\n' + declaration(manager,'func cancelDownload(')
         + '\n}\nextension Download {\n' + declaration(model,'func removeStagedFiles(') + '\n}')

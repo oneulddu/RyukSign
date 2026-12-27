@@ -221,7 +221,7 @@ final class AppFileHandler: NSObject, @unchecked Sendable {
 		_didAddToDatabase = true
 		let proof = await MainActor.run { self._download?.acquisition?.completed(with:self._download?.completedAssetPath) }
 		PublicAcquisition.record(proof, for: _uuid)
-		AppOrigins.shared.set(_download?.origin, for: _uuid)
+		AppOrigins.shared.set(_download?.libraryOrigin, for: _uuid)
 
 		// The library row has to be read on the context's own queue.
 		guard let imported = Storage.shared.app(withUuid: _uuid) else {

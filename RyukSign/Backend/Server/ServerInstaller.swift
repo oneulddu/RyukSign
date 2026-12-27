@@ -87,6 +87,8 @@ class ServerInstaller: Identifiable, ObservableObject {
 	let app: (identifier: String?, name: String?, version: String?)
 	@ObservedObject var viewModel: InstallerStatusViewModel
 	private var _server: Application?
+	// One read per install, so the host always matches the certificate
+	private(set) lazy var pack = InstallService.pack()
 
 	private var backgroundTaskManager: BackgroundTaskManager?
 
@@ -104,7 +106,6 @@ class ServerInstaller: Identifiable, ObservableObject {
 			try _configureRoutes()
 			try server.server.start()
 			_needsShutdown = true
-			FileLogger.log("server listening on \(sni()):\(port), payload=\(payloadEndpoint.absoluteString)", category: "install")
 		} catch {
 			FileLogger.error("server failed to start: \(error)", category: "install")
 			startupError = error
@@ -119,8 +120,6 @@ class ServerInstaller: Identifiable, ObservableObject {
 	private func _configureRoutes() throws {
 		_server?.get("*") { [weak self] req in
 			guard let self else { return Response(status: .badGateway) }
-
-			FileLogger.log("request: \(req.method.rawValue) \(req.url.path)", category: "install")
 
 			switch req.url.path {
 			case plistEndpoint.path:
@@ -246,7 +245,6 @@ class ServerInstaller: Identifiable, ObservableObject {
 
 		let host = sni()
 		let addresses = Self.resolve(host)
-		FileLogger.log("\(host) resolves to \(addresses.isEmpty ? "nothing" : addresses.joined(separator: ", "))", category: "install")
 
 		var comps = URLComponents()
 		comps.scheme = "https"
@@ -262,7 +260,7 @@ class ServerInstaller: Identifiable, ObservableObject {
 			FileLogger.log("self check reached the server: HTTP \(status)", category: "install")
 			return status == 200 ? nil : Abort(.badGateway, reason: "Installation server health check returned HTTP \(status).")
 		} catch {
-			FileLogger.error("self check could not reach \(url.absoluteString): \(error.localizedDescription)", category: "install")
+			FileLogger.error("self check could not reach \(url.absoluteString) (\(addresses.joined(separator: ", "))): \(error.localizedDescription)", category: "install")
 			if LocalCertificate.isEnabled, !LocalCertificate.isTrusted {
 				return NSError(domain: "Install", code: -1, userInfo: [
 					NSLocalizedDescriptionKey: String.localized("The on-device certificate isn't trusted yet. Install its profile and turn on full trust in Settings › Installation.")

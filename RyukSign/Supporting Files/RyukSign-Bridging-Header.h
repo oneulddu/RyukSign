@@ -5,3 +5,6 @@
 #include "MachOUtils.h"
 #include "ProvisionContent.h"
 #include "iconPoc.h"
+#include "IconCatalog.h"
+#include "InstallService.h"
+#include "FRCrashHandler.h"

@@ -18,12 +18,14 @@ struct BatchItem: Identifiable {
 		case installed
 		case failed(String)
 		case skipped
+		case held
 	}
 
 	let id: String
 	let app: AppInfoPresentable
 	var state: State = .queued
 	var signed: Signed?
+	var escapeReport: EscapeReport?
 
 	init(app: AppInfoPresentable) {
 		self.id = app.uuid ?? UUID().uuidString
@@ -83,6 +85,12 @@ final class BatchJobRunner: ObservableObject {
 	private var _skipRequested = false
 	private var _started = false
 	private var _installContinuation: CheckedContinuation<Result<Void, Error>, Never>?
+	private var _reviews: Task<Void, Never>?
+	private let _keepAlive = BackgroundTaskManager(
+		taskName: "Batch",
+		expirationTitle: .localized("Batch continuing"),
+		expirationBody: .localized("The remaining apps will continue when you reopen the app")
+	)
 
 	init(
 		apps: [AppInfoPresentable],
@@ -124,25 +132,26 @@ final class BatchJobRunner: ObservableObject {
 		}.count
 	}
 
+	var held: Int {
+		items.filter { $0.state == .held }.count
+	}
+
 	func run() async {
 		guard !_started else { return }
 		_started = true
 
-		// One assertion for the whole queue per-app ones drop to zero between apps and let iOS suspend us
-		let keepAlive = BackgroundTaskManager(
-			taskName: "Batch",
-			expirationTitle: .localized("Batch continuing"),
-			expirationBody: .localized("The remaining apps will continue when you reopen the app")
-		)
-		keepAlive.start()
-		defer { keepAlive.stop() }
+		// One assertion for the whole queue, separate ones leave gaps between apps where iOS suspends us
+		_keepAlive.start()
+		defer { _keepAlive.stop() }
 
 		if mode.signs {
 			await _signAll()
+			_reportSigned(items)
 		}
 
 		if mode.installs, !_cancelled {
 			await _installAll()
+			JobActivity.shared.finish(.installing, items.contains { $0.state == .installed } ? .done : .failed)
 		}
 
 		phase = .finished
@@ -182,26 +191,58 @@ final class BatchJobRunner: ObservableObject {
 				continue
 			}
 
-			items[index].state = .working
+			await _sign(at: index, options: _overrides[items[index].id] ?? _options.resolved(for: app), remaining: items.count - index)
+		}
+	}
 
-			let options = _overrides[items[index].id] ?? _options.resolved(for: app)
-			let icon = _icons[items[index].id]
+	private func _sign(at index: Int, options: Options, remaining: Int = 1) async {
+		let app = items[index].app
+		JobActivity.shared.begin(.signing, app.name ?? .localized("Unknown"), remaining: remaining)
+		items[index].state = .working
 
-			let result = await FR.signPackageFile(app, using: options, icon: icon, certificate: _certificate,
-												  isCancelled: { self._cancelled })
-			guard !_cancelled else { return }
+		let result = await FR.signPackageFile(app, using: options, icon: _icons[items[index].id], certificate: _certificate,
+											  escapeReview: .hold, isCancelled: { self._cancelled })
+		guard !_cancelled else { return }
 
-			switch result {
-			case .success(let signed):
-				items[index].signed = signed
-				items[index].state = .signed
+		switch result {
+		case .success(let signed):
+			items[index].signed = signed
+			items[index].state = .signed
 
-				if options.post_deleteAppAfterSigned, !app.isSigned {
-					Storage.shared.deleteApp(for: app)
-				}
-			case .failure(let error):
-				items[index].state = .failed(error.localizedDescription)
+			if options.post_deleteAppAfterSigned, !app.isSigned {
+				Storage.shared.deleteApp(for: app)
 			}
+		case .failure(let held as EscapeScanGate.Held):
+			items[index].escapeReport = held.report
+			items[index].state = .held
+		case .failure(let error):
+			items[index].state = .failed(error.localizedDescription)
+		}
+	}
+
+	/// Signs a reviewed held app, then installs it if the batch installs
+	func signAnyway(_ id: BatchItem.ID) {
+		let previous = _reviews
+		_reviews = Task {
+			await previous?.value
+			guard let index = items.firstIndex(where: { $0.id == id }), items[index].state == .held else { return }
+
+			var options = _overrides[id] ?? _options.resolved(for: items[index].app)
+			options.escapeScan = false
+
+			_keepAlive.start()
+			defer { _keepAlive.stop() }
+
+			phase = .signing
+			currentIndex = index
+			await _sign(at: index, options: options)
+			_reportSigned([items[index]])
+			if mode.installs, items[index].state == .signed {
+				phase = .installing
+				await _install(at: index)
+				JobActivity.shared.finish(.installing, items[index].state == .installed ? .done : .failed)
+			}
+			phase = .finished
 		}
 	}
 
@@ -210,44 +251,66 @@ final class BatchJobRunner: ObservableObject {
 
 		for index in items.indices {
 			guard !_cancelled else { return }
-			// Still queued means install-only; anything else never produced a package.
-			switch items[index].state {
-			case .signed, .alreadySigned, .queued: break
-			default: continue
+			// Still queued means install only, anything else never made a package
+			guard _isInstallable(items[index]) else { continue }
+			await _install(at: index, remaining: items[index...].filter(_isInstallable).count)
+		}
+	}
+
+	private func _reportSigned(_ items: [BatchItem]) {
+		var signed: [String] = [], failed: [String] = [], held: [String] = []
+		for item in items {
+			let name = item.installable.name ?? .localized("Unknown")
+			switch item.state {
+			case .signed: signed.append(name)
+			case .failed: failed.append(name)
+			case .held: held.append(name)
+			default: break
 			}
+		}
+		JobActivity.shared.finish(.signing, !held.isEmpty ? .needsReview(held) : signed.isEmpty ? .failed : .done)
+		DownloadAlert.reportSigning(signed: signed, failed: failed, held: held)
+	}
 
-			currentIndex = index
-			items[index].state = .working
+	private func _isInstallable(_ item: BatchItem) -> Bool {
+		switch item.state {
+		case .signed, .alreadySigned, .queued: true
+		default: false
+		}
+	}
 
-			let installer = AppInstaller(app: items[index].installable)
-			currentInstaller = installer
+	private func _install(at index: Int, remaining: Int = 1) async {
+		currentIndex = index
+		items[index].state = .working
 
-			let result = await withCheckedContinuation { (continuation: CheckedContinuation<Result<Void, Error>, Never>) in
-				_installContinuation = continuation
-				installer.start { [weak self] outcome in
-					if case .success(.cancelled) = outcome { self?._skipRequested = true }
-					self?._resumeInstall(outcome.map { _ in () })
-				}
+		let installer = AppInstaller(app: items[index].installable)
+		currentInstaller = installer
+
+		let result = await withCheckedContinuation { (continuation: CheckedContinuation<Result<Void, Error>, Never>) in
+			_installContinuation = continuation
+			installer.start(remaining: remaining) { [weak self] outcome in
+				if case .success(.cancelled) = outcome { self?._skipRequested = true }
+				self?._resumeInstall(outcome.map { _ in () })
 			}
+		}
 
-			installer.stop()
-			currentInstaller = nil
+		installer.stop()
+		currentInstaller = nil
 
-			guard !_cancelled else { return }
+		guard !_cancelled else { return }
 
-			if _skipRequested {
-				_skipRequested = false
-				items[index].state = .skipped
-				continue
-			}
+		if _skipRequested {
+			_skipRequested = false
+			items[index].state = .skipped
+			return
+		}
 
-			switch result {
-			case .success:
-				items[index].state = .installed
-				InstallCleanup.stage(items[index].installable)
-			case .failure(let error):
-				items[index].state = .failed(error.localizedDescription)
-			}
+		switch result {
+		case .success:
+			items[index].state = .installed
+			InstallCleanup.stage(items[index].installable)
+		case .failure(let error):
+			items[index].state = .failed(error.localizedDescription)
 		}
 	}
 

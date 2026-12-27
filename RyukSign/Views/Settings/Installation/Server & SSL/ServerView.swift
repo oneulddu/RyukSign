@@ -6,45 +6,7 @@
 //
 
 import SwiftUI
-import NimbleJSON
 import NimbleViews
-
-// MARK: - Extension: Model
-extension ServerView {
-	struct ServerPackModel: Decodable {
-		var cert: String
-		var ca: String
-		var key: String
-		var info: ServerPackInfo
-		
-		private enum CodingKeys: String, CodingKey {
-			case cert, ca, key1, key2, info
-		}
-		
-		init(from decoder: Decoder) throws {
-			let container = try decoder.container(keyedBy: CodingKeys.self)
-			cert = try container.decode(String.self, forKey: .cert)
-			ca = try container.decode(String.self, forKey: .ca)
-			let key1 = try container.decode(String.self, forKey: .key1)
-			let key2 = try container.decode(String.self, forKey: .key2)
-			key = key1 + key2
-			info = try container.decode(ServerPackInfo.self, forKey: .info)
-		}
-		
-		struct ServerPackInfo: Decodable {
-			var issuer: Domains
-			var domains: Domains
-		}
-		
-		struct Domains: Decodable {
-			var commonName: String
-			
-			private enum CodingKeys: String, CodingKey {
-				case commonName = "commonName"
-			}
-		}
-	}
-}
 
 // MARK: - View
 struct ServerView: View {
@@ -65,8 +27,9 @@ struct ServerView: View {
 						Text(_serverMethods[index]).tag(index)
 					}
 				}
-				Toggle(.localized("Only use localhost address"), systemImage: "lifepreserver", isOn: $_ipFix)
-					.disabled(_serverMethod != 1)
+				if _serverMethod == 1 {
+					Toggle(.localized("Only use localhost address"), systemImage: "lifepreserver", isOn: $_ipFix)
+				}
 			}
 			
 			if _serverMethod == 0 {
@@ -79,7 +42,7 @@ struct ServerView: View {
 				Text(.localized("Shows an error when iOS rejects an app, like an update signed with a different certificate. Turn it off if installs that worked show as failed."))
 			}
 		}
-		.task(id: _useLocalCertificate && _serverMethod == 0) { _refreshTrust() }
+		.task(id: _usesLocalCertificate && _serverMethod == 0) { _refreshTrust() }
 		.onChange(of: _scenePhase) { phase in
 			if phase == .active { _refreshTrust() }
 		}
@@ -88,14 +51,18 @@ struct ServerView: View {
 
 // MARK: - View extension
 private extension ServerView {
+	var _usesLocalCertificate: Bool { LocalCertificate.usesOnDevice(_useLocalCertificate) }
+
 	var _certificateSection: some View {
 		Section {
-			Picker(.localized("Certificate"), systemImage: "lock.shield", selection: $_useLocalCertificate) {
-				Text(verbatim: "RyukSign").tag(false)
-				Text(.localized("On Device")).tag(true)
+			if InstallService.isAvailable {
+				Picker(.localized("Certificate"), systemImage: "lock.shield", selection: $_useLocalCertificate) {
+					Text(verbatim: "RyukSign").tag(false)
+					Text(.localized("On Device")).tag(true)
+				}
 			}
 
-			if _useLocalCertificate {
+			if _usesLocalCertificate {
 				LabeledContent(.localized("Status")) {
 					Text(_trust.trusted ? .localized("Trusted") : .localized("Not Trusted"))
 						.foregroundStyle(_trust.trusted ? .green : .orange)
@@ -103,26 +70,26 @@ private extension ServerView {
 				NavigationLink("On-Device CA Guide") { LocalCertificateGuideView() }
 			} else {
 				Button(.localized("Update SSL Certificates"), systemImage: "arrow.down.doc") {
-					FR.downloadSSLCertificates { success in
-						DispatchQueue.main.async {
-							UIAlertController.showAlertWithOk(
-								title: .localized("SSL Certificates"),
-								message: success
-									? .localized("Certificates updated successfully.")
-									: .localized("Failed to download, check your internet connection and try again.")
-							)
-						}
+					Task {
+						let success = await InstallService.refresh()
+						if success { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+						UIAlertController.showAlertWithOk(
+							title: .localized("SSL Certificates"),
+							message: success
+								? .localized("Certificates updated successfully.")
+								: .localized("Failed to download, check your internet connection and try again.")
+						)
 					}
 				}
 			}
 		} footer: {
-			if _useLocalCertificate {
+			if _usesLocalCertificate {
 				Text(.localized("After installing the profile, turn on full trust for it in Settings › General › About › Certificate Trust Settings."))
 			}
 		}
 	}
 
 	func _refreshTrust() {
-		_trust.check(method: _serverMethod, enabled: _useLocalCertificate)
+		_trust.check(method: _serverMethod, enabled: _usesLocalCertificate)
 	}
 }

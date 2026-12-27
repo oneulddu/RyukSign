@@ -22,7 +22,7 @@ extension SourcesAddView {
 			guard let httpResponse = response as? HTTPURLResponse,
 				httpResponse.statusCode == 200 else {
 				await MainActor.run {
-					ryukReposFetchError = "Failed to fetch repository list. Server returned an error."
+					ryukReposFetchError = .localized("Failed to fetch repository list. Server returned an error.")
 					Logger.misc.error("Failed to fetch Ryuk repos: Invalid response")
 				}
 				return
@@ -32,7 +32,7 @@ extension SourcesAddView {
 
 			guard let strings = raw as? [String] else {
 				await MainActor.run {
-					ryukReposFetchError = "Unexpected JSON format in repos.json"
+					ryukReposFetchError = .localized("Unexpected JSON format in repos.json")
 				}
 				return
 			}
@@ -51,9 +51,9 @@ extension SourcesAddView {
 				if (error as NSError).code == NSURLErrorNotConnectedToInternet ||
 					(error as NSError).code == NSURLErrorTimedOut ||
 					(error as NSError).code == NSURLErrorNetworkConnectionLost {
-					ryukReposFetchError = "No internet connection. Please check your network and try again."
+					ryukReposFetchError = .localized("No internet connection. Please check your network and try again.")
 				} else {
-					ryukReposFetchError = "Failed to load repositories: \(error.localizedDescription)"
+					ryukReposFetchError = .localized("Failed to load repositories: %@", arguments: error.localizedDescription)
 				}
 				ryukReposCount = 0
 				Logger.misc.error("Failed to fetch Ryuk repos: \(error.localizedDescription)")
@@ -65,7 +65,7 @@ extension SourcesAddView {
 	func _addRyukRepos() {
 		guard !ryukRepos.isEmpty else {
 			_isAddingRyukRepos = false
-			Toast.error("No Ryuk repositories available", duration: .sticky)
+			Toast.error(.localized("No Ryuk repositories available"), duration: .sticky)
 			return
 		}
 
@@ -75,7 +75,7 @@ extension SourcesAddView {
 				let dict = Dictionary(fetched.filter(\.isCurrent).map { ($0.url, $0.data) }, uniquingKeysWith: { first, _ in first })
 				if dict.isEmpty {
 					_isAddingRyukRepos = false
-					Toast.error("Failed to fetch repository data. Please check your connection and try again.", duration: .sticky)
+					Toast.error(.localized("Failed to fetch repository data. Please check your connection and try again."), duration: .sticky)
 				} else {
 					_isAddingRyukRepos = false
 					do {
@@ -132,21 +132,8 @@ extension SourcesAddView {
 
 	// MARK: - Premium RyukSign API
 
-	func _validatePremiumAPIKey() {
-		let apiKey = _premiumAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-
-		guard apiKey.hasPrefix("RYK-"), apiKey.count >= 16 else {
-			_premiumErrorMessage = RyukSignAPI.errorMessage("Invalid key format. Keys should be in format: RYK-XXXX-XXXX-XXXX")
-			_showPremiumError = true
-			return
-		}
-
-		_showPremiumKeyPrompt = false
-
-		_runPremiumTask {
-			try await PremiumManager.shared.redeem(key: apiKey)
-		} onSuccess: { count in
-			Toast.success(.localized("Added %lld premium repositories", arguments: count))
+	func _redeemPremium() {
+		PremiumPrompt.redeem { _ in
 			_refreshFilteredRecommendedSourcesData()
 			dismiss()
 		}
@@ -155,46 +142,26 @@ extension SourcesAddView {
 	func _restorePremium() {
 		guard RyukSignAPI.hasStoredPremiumButNotLocal || RyukSignAPI.getSavedPremiumURLs() != nil || RyukSignAPI.isPremium else {
 			do { try RyukSignAPI.clearPremiumIdentity() }
-			catch { _premiumErrorMessage = error.localizedDescription; _showPremiumError = true; return }
-			_premiumAPIKey = ""
-			_showPremiumKeyPrompt = true
+			catch { PremiumPrompt.showError(error); return }
+			_redeemPremium()
 			return
 		}
 
-		_runPremiumTask {
-			try await PremiumManager.shared.restore()
-		} onSuccess: { count in
-			Toast.success(.localized("Restored %lld premium repositories", arguments: count))
-			_refreshFilteredRecommendedSourcesData()
+		Task {
+			do {
+				let count = try await PremiumManager.shared.restore()
+				Toast.success(.localized("Restored %lld premium repositories", arguments: count))
+				_refreshFilteredRecommendedSourcesData()
+			} catch {
+				PremiumPrompt.showError(error)
+			}
 		}
 	}
 
 	func _resetPremium() {
 		do { try PremiumManager.shared.reset() }
-		catch { _premiumErrorMessage = error.localizedDescription; _showPremiumError = true; return }
+		catch { PremiumPrompt.showError(error); return }
 		Toast.success(.localized("Premium activation has been reset"))
 		_refreshFilteredRecommendedSourcesData()
-	}
-
-	private func _runPremiumTask(
-		_ work: @escaping () async throws -> Int,
-		onSuccess: @escaping (Int) -> Void
-	) {
-		_isValidatingAPIKey = true
-
-		Task { @MainActor in
-			defer {
-				_isValidatingAPIKey = false
-				_premiumAPIKey = ""
-			}
-
-			do {
-				onSuccess(try await work())
-			} catch {
-				_premiumErrorMessage = RyukSignAPI.errorMessage(error.localizedDescription)
-				_showPremiumError = true
-				UINotificationFeedbackGenerator().notificationOccurred(.error)
-			}
-		}
 	}
 }

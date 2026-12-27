@@ -1,16 +1,22 @@
 """Adapted from korboybeats/KorSign a1dbd06. Offline archive ownership check; production handlers with fake zip/HTTP services."""
 from pathlib import Path
+from test_source_updates import declaration
 import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
 owner = (root / 'RyukSign/Utilities/Handlers/InstallationArchive.swift').read_text()
 handler = (root / 'RyukSign/Utilities/Handlers/ArchiveHandler.swift').read_text()
+archiver = (root / 'RyukSign/Utilities/Handlers/AppArchiver.swift').read_text()
+file_ops = (root / 'RyukSign/Views/Files/FileOperations.swift').read_text()
+fm_helpers = (root / 'RyukSign/Extensions/FileManager+documents.swift').read_text()
 server = (root / 'RyukSign/Backend/Server/ServerInstaller.swift').read_text()
 installer = (root / 'RyukSign/Backend/Observable/AppInstaller.swift').read_text()
 compute = (root / 'RyukSign/Backend/Server/ServerInstaller+Compute.swift').read_text()
 manifest = compute[compute.index('\tvar installManifest:'):]
 resolver = (root / 'RyukSign/Backend/Server/ManifestService.swift').read_text()
+service = (root / 'RyukSign/Backend/Server/InstallService.swift').read_text()
+resolver = service[service.index("extension URLComponents {"):] + '\n' + resolver
 # Stub only the external HTTP probe; metadata/URL generation remains production code.
 resolver = resolver[:resolver.index('\tprivate static func _serves')] + '\tprivate static func _serves(_ url: URL) async -> Bool { false }\n}'
 handler = handler.replace('Int(Date().timeIntervalSince1970)', '1700000000')
@@ -52,12 +58,23 @@ final class Storage {
 enum SigningFileHandlerError: Error { case appNotFound }
 enum ZipCompression: Int { case NoCompression = 0, DefaultCompression = -1 }
 enum AppArchiver {
+''' + declaration(archiver, 'static func zip(') + '\n' + declaration(archiver, 'static func archive(') + r'''
+}
+enum FileOperations {
+    private static var _fm: FileManager { .default }
+''' + declaration(file_ops, 'static func uniqueURL(') + '\n' + declaration(file_ops, 'static func packageIPA(') + r'''
+}
+struct ArchiveBackend {
+    static let current = ArchiveBackend()
+    var engine: AppArchiver.Type { AppArchiver.self }
+}
+extension AppArchiver {
     static var shouldFail = false
     static var lastDestination: URL?
     static var lastCompression: ZipCompression?
     static var holdZip: (() -> Void)?
-    static func zip(payload: URL, to url: URL, compression: ZipCompression, progress: (Double) -> Void) throws {
-        lastDestination = url
+    static func zip(directory payload: URL, to url: URL, compression: ZipCompression, progress: ((Double) -> Void)?) throws {
+        lastDestination = payload
         lastCompression = compression
         holdZip?()
         try Data("fixture".utf8).write(to: url)
@@ -65,6 +82,7 @@ enum AppArchiver {
     }
 }
 extension FileManager {
+''' + declaration(fm_helpers, 'func uniqueTemporaryDirectory(') + r'''
     var archives: URL { exportsDirectory }
     func createDirectoryIfNeeded(at url: URL) throws {
         try createDirectory(at: url, withIntermediateDirectories: true)
@@ -96,7 +114,29 @@ enum FileLogger {
     static func error(_ message: String, category: String) {}
 }
 enum LocalCertificate { static let isEnabled = false, isTrusted = false }
+enum InstallService {
+    static func url(_ path: String, _ items: [URLQueryItem]) -> URL? { nil }
+    static func pack() -> String? { nil }
+}
+enum InstallConnection {
+    case direct
+    static let current = Self.direct
+    static func connectDirectly() async throws {}
+}
+enum LoopbackVPN {
+    static let usesServerOnMobileData = false, shouldAutoConnect = false
+    static let mobileDataMessage = "cellular", notConnectedMessage = "not connected"
+    static func isBlockedOnMobileData() async -> Bool { false }
+    static func ensureConnected() async -> Bool { true }
+}
+enum BuiltInTunnel {
+    static let shared = Self.active
+    case active
+    func keepingAwake(_ job: () async throws -> Void) async rethrows { try await job() }
+}
+enum Toast { static func info(_ title: String, systemImage: String) {} }
 final class InstallerStatusViewModel: ObservableObject {
+    var isIDevice = true
     enum InstallerStatus {
         case none, ready, sendingManifest, sendingPayload, installing
         case completed(Result<Void, Error>), broken(Error)
@@ -238,6 +278,9 @@ pipeline_stubs = r'''
     }
 }
 @MainActor final class PipelineCheck {
+    var _runTask: Task<Void, Never>?
+    var _progressObserver: AnyCancellable?
+    var isAwaitingVPN = false
     enum Outcome { case exported(URL?), installed }
     let app: AppInfoPresentable = TestApp()
     let viewModel = InstallerStatusViewModel()
@@ -293,6 +336,12 @@ checks = r'''
         try fm.createDirectory(at: exportsDirectory, withIntermediateDirectories: true)
         let original = sourceDirectory.appendingPathComponent("original")
         try Data("original".utf8).write(to: original)
+        let sibling = root.appendingPathComponent("Example.zip")
+        try Data("keep".utf8).write(to: sibling)
+        let packaged = try await FileOperations.packageIPA(appDirectory: sourceDirectory, into: root)
+        assert(packaged.lastPathComponent == "Example.ipa")
+        assert(try! Data(contentsOf: packaged) == Data("fixture".utf8))
+        assert(try! Data(contentsOf: sibling) == Data("keep".utf8))
 
         // The returned owner survives the producer, including an async consumer's delay.
         var archive: InstallationArchive? = try await prepare(InstallerStatusViewModel())
@@ -504,6 +553,8 @@ checks = r'''
         // Export moves the file outside the owner's cleanup boundary.
         var handler: ArchiveHandler? = ArchiveHandler(app: TestApp(), viewModel: InstallerStatusViewModel())
         try await handler!.move()
+        UserDefaults.standard.setVolatileDomain([ArchiveHandler.compressionKey: ZipCompression.NoCompression.rawValue],
+                                                forName: UserDefaults.argumentDomain)
         var exportedArchive: InstallationArchive? = try await handler!.archive(forExport: true)
         assert(AppArchiver.lastCompression == .DefaultCompression)
         let exportFolder = exportedArchive!.directory

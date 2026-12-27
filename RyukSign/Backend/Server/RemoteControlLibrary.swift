@@ -138,7 +138,6 @@ import Foundation
 		try requireIdle()
 		let app = try app(id)
 		// Modify-only outputs are also Signed rows, but have no signing certificate.
-		guard storage.getCertificate(from: app) != nil else { throw RemoteFailure(409) }
-		InstallQueue.shared.enqueue(app)
+		guard storage.getCertificate(from: app) != nil, InstallQueue.shared.enqueue(app) else { throw RemoteFailure(409) }
 	}
 }

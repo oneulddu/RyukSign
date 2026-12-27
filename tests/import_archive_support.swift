@@ -22,7 +22,7 @@ final class Download {
 	let expectation: ImportExpectation? = nil
 	let acquisition: PublicAcquisition? = nil
 	let completedAssetPath: [URL]? = nil
-	let lifecycle = NSRecursiveLock(), appDescription: String? = nil, origin: String? = nil
+	let lifecycle = NSRecursiveLock(), appDescription: String? = nil, libraryOrigin: String? = nil
 	let stagingDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 	let id: String, url: URL
 	var importTask: Task<Void,Never>?, preparation:Task<Void,Never>?, sharedCopyCleanup:(() -> Void)?
@@ -83,6 +83,7 @@ private var extractionPause: ExtractionPause?
 
 extension String {
 	static func localized(_ text: String) -> String { text }
+	static func localized(_ text: String, arguments: CVarArg...) -> String { String(format: text, arguments: arguments) }
 }
 enum UIAlertController {
 	static var message: String?
@@ -105,8 +106,16 @@ final class DownloadManager {
 	func endLiveActivity() {}
 	func forceNextProgressUpdate() {}
 	func updateLiveActivity(activeDownloads:[Download]) {}
-	func finishImport(of download:Download,succeeded:Bool) { downloads.removeAll { $0 === download }; finished?(download) }
+	func finishImport(of download:Download,succeeded:Bool,error:Error? = nil) { downloads.removeAll { $0 === download }; finished?(download) }
 	func autoSignOrFinish(_ app:AppInfoPresentable,for download:Download) { finishImport(of:download,succeeded:true) }
+}
+enum ZipListing {
+	static func wrapsApps(_ url: URL) -> Bool { false }
+}
+extension FR {
+	static func _importWrappedPackages(_ zip: URL, download: Download?) async throws -> AppInfoPresentable {
+		fatalError("An IPA must not be imported as a wrapped archive")
+	}
 }
 struct ErrorDelegate {func showUIErrorMessage(title:String,message:String) {}}
 struct UINotificationFeedbackGenerator {enum Kind {case error};func notificationOccurred(_ kind:Kind) {}}

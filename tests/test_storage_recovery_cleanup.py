@@ -28,6 +28,7 @@ extension FileManager {
     var certificates: URL { testRoot.appendingPathComponent("Documents/Certificates") }
     var archives: URL { testRoot.appendingPathComponent("Documents/Archives") }
     var tweaksLibrary: URL { testRoot.appendingPathComponent("Documents/Tweaks") }
+    var entitlementsLibrary: URL { testRoot.appendingPathComponent("Documents/Entitlements") }
     var logs: URL { testRoot.appendingPathComponent("Documents/Logs") }
     var webManagerInbox: URL { testRoot.appendingPathComponent("Documents/WebManager") }
     func allocatedSize(at url: URL) -> Int64 {
@@ -45,6 +46,7 @@ struct App {
 }
 struct CertificatePair {
     var uuid: String?
+    var nickname: String?
     static func fetchRequest() -> Int { 0 }
 }
 struct Description { var url: URL? }
@@ -58,6 +60,8 @@ struct Container {
     }
 }
 @MainActor final class Storage {
+    struct Profile { let Name: String }
+    func getProvisionFileDecoded(for cert: CertificatePair) -> Profile? { nil }
     static let shared = Storage()
     var isReady = true
     var apps: [App] = []
@@ -72,12 +76,17 @@ struct Container {
     func deleteApps(_ selected: [App]) { deletedApps += selected.count }
 }
 @MainActor final class StorageManager {
+    nonisolated static func purgeStaleTemporary(olderThan age: TimeInterval) {}
     var entries: [StorageLocation: [StorageEntry]] = [:]
     var report: StorageReport?
     func snapshot() -> LibrarySnapshot { _librarySnapshot() }
     func refresh() { report = StorageScanner.scan(_librarySnapshot()) }
     nonisolated static func purgeCaches() { StorageScanner.purge(contentsOf: StorageScanner.cachesDirectory) }
 ''' + methods + r'''
+}
+enum WebManagerRouter {
+    enum Destination { case library, inbox }
+    static func destination(for url: URL) -> Destination { url.pathExtension == "ipa" ? .library : .inbox }
 }
 @main struct Check {
     @MainActor static func main() async throws {

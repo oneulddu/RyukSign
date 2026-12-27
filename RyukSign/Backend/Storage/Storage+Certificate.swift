@@ -52,6 +52,7 @@ extension Storage {
 					_applySelfUpdateUUID(previousSelfUpdateUUID, in: after)
 				}
 				revokagedCertificate(for: new)
+				CertificateReminders.reschedule()
 				UIImpactFeedbackGenerator(style: .light).impactOccurred()
 				completion(nil)
 			case .failure(let error):
@@ -71,6 +72,7 @@ extension Storage {
 			context.delete(cert)
 			guard case .success = saveContext() else { return }
 			if let url { try? FileManager.default.removeItem(at: url) }
+			CertificateReminders.reschedule()
 			let after = getAllCertificates()
 			if selectedUUID == deletedUUID {
 				_applySelectedUUID(after.first?.uuid, in: after)
@@ -300,4 +302,10 @@ extension CertificatePair {
 		NSSortDescriptor(keyPath: \CertificatePair.date, ascending: false),
 		NSSortDescriptor(keyPath: \CertificatePair.uuid, ascending: true)
 	]
+}
+
+extension Collection where Element == CertificatePair {
+	func selected(_ uuid: String?) -> CertificatePair? {
+		first { $0.uuid == uuid } ?? first
+	}
 }

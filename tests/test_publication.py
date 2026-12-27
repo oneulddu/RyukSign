@@ -27,6 +27,7 @@ def sources(exercises=None):
     delegates = production(observable + "DownloadManager+Delegates.swift")
     nav = production("RyukSign/Views/TabView/RootPresentation.swift")
     onboarding = production("RyukSign/Views/Settings/LocalOnboarding.swift")
+    certificate = production("RyukSign/Backend/Server/LocalCertificate.swift")
     launch = production("RyukSign/RyukSignApp.swift")
     controller = production(observable + "PublicationController.swift", ("UIKit", "CoreData", "UserNotifications", "BackgroundTasks", "WidgetKit", "AltSourceKit"))
     controller = controller.replace("let fresh = try? PublicProjection.Library().stamp","await FixtureIO.beforeCommit?.hold()\nlet fresh = try? PublicProjection.Library().stamp")
@@ -48,6 +49,9 @@ def sources(exercises=None):
         declaration(production("RyukSign/Backend/GitHub/PremiumOrigin.swift"), "enum CredentialEpoch {"),
         "extension RepositoryProvider {" + set_token + "}",
         production(storage + "AppOrigins.swift").replace("URL.applicationSupportDirectory", "Fixture.root"),
+        declaration(production("RyukSign/Utilities/ImportVerification.swift"), "struct ImportExpectation:"),
+        "struct Download { let url: URL, origin: AppOrigin?, expectation: ImportExpectation?; let onlyArchiving = false\n" +
+        declaration(production(observable + "Download.swift"), "var libraryOrigin:") + "\n}",
         parser, production("RyukSign/Backend/GitHub/SourceURLPolicy.swift"),
         declaration(auth, "struct RepositoryAttempt {"), declaration(auth, "struct RepositoryRequests {"), declaration(auth, "final class CatalogRedirectTrace:"),
         "@MainActor enum ResetView {" + reset + "}",
@@ -58,9 +62,10 @@ def sources(exercises=None):
         "var _task: Task<Void,Never>?, _byLibraryUUID = [String:Int](), _githubByUUID = [String:Int](), libraryKeys = Set<String>(); let _trigger = PassthroughSubject<Void,Never>()",
         declaration(checker,"static func persistedPins("), declaration(checker,"func reloadPreferences("),
         checker[checker.index("struct SourceSnapshot:"):], catalog, envelope, controller, consent[:consent.index("struct PublicationToggle")],
-        production("RyukSign/Utilities/LocalIntent.swift"), declaration(nav, "@MainActor final class LocalNavigation"),
+        production("RyukSign/Utilities/LocalIntent.swift"), "struct CrashReport: Equatable {}", declaration(nav, "@MainActor final class LocalNavigation"),
         delegates[delegates.index("extension DownloadManager: UNUserNotificationCenterDelegate"):],
         declaration(onboarding, "enum OnboardingState:"), declaration(onboarding, "@MainActor final class OnDeviceTrust:"),
+        "extension LocalCertificate {\n" + certificate[certificate.index("static let enabledKey"):certificate.index("static var chainURL:")] + "}",
         declaration(nav, "private struct SceneSheetSeat:"), declaration(nav, "struct LocalStoryContent:"),
         "@MainActor class AppDelegate {var preparedInstallation = false\n" + declaration(launch, "func prepareInstallation()") + "\n}",
         declaration(widget, "private struct UpdatesEntry:"), declaration(widget, "private struct UpdatesProvider:"),

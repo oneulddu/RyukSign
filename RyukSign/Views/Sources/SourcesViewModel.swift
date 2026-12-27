@@ -48,6 +48,14 @@ final class SourcesViewModel: ObservableObject {
 	private var premiumObserver: AnyCancellable?
 	private var repositoryObserver: AnyCancellable?
 
+	func sourceID(for repository: ASRepository) -> String? {
+		repository.apps.first?.sourceIdentifier
+	}
+
+	@MainActor func reload(_ changed: [AltSource]) async {
+		await fetchSources(Storage.shared.getSources(), refresh: true)
+	}
+
 	@MainActor static func sourceRequests(_ url: URL) throws -> RepositoryRequests {
 		try RepositoryProvider.validateSource(url)
 		shared.observeAuthentication()
@@ -231,7 +239,8 @@ final class SourcesViewModel: ObservableObject {
 				Logger.misc.error("Source has no URL: \(source.name ?? "Unknown", privacy: .public)")
 				return nil
 			}
-			guard let requests = try? Self.sourceRequests(url) else { return nil }
+			guard var requests = try? Self.sourceRequests(url) else { return nil }
+			if let agent = UserAgentSettings.value(forSource: source.identifier) { requests.setUserAgent(agent) }
 			return FetchItem(source: source, endpoint: url, requests: requests)
 		}
 

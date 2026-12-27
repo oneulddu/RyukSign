@@ -8,16 +8,34 @@
 import UIKit
 import UniformTypeIdentifiers
 import NimbleExtensions
+import NimbleViews
 
-/// UIKit presented. In a SwiftUI `.sheet` the picker dismisses itself and desyncs the binding,
-/// which then swallows later presentations.
+/// In a SwiftUI `.sheet` the picker dismisses itself and later ones never show
 enum DocumentPicker {
-	static func open(
+	@MainActor static func open(
 		_ types: [UTType],
 		multiple: Bool = false,
 		folder: ImportFolder? = nil,
 		onPick: @escaping ([URL]) -> Void
 	) {
+		#if targetEnvironment(macCatalyst)
+		if #available(iOS 17.0, *) {
+			guard let presenter = UIApplication.topViewController() else { return }
+			FileImporterRepresentableView.present(from: presenter, allowedContentTypes: types, allowsMultipleSelection: multiple) { result in
+				Task {
+					do {
+						let urls = try result.get()
+						guard !urls.isEmpty else { return }
+						let files = try await _copyImports(urls)
+						await MainActor.run { onPick(files) }
+					} catch {
+						await MainActor.run { Toast.error(error.localizedDescription) }
+					}
+				}
+			}
+			return
+		}
+		#endif
 		let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
 		picker.allowsMultipleSelection = multiple
 		_present(picker, folder: folder) { urls in
@@ -25,6 +43,27 @@ enum DocumentPicker {
 			onPick(urls)
 		}
 	}
+
+	#if targetEnvironment(macCatalyst)
+	private static func _copyImports(_ urls: [URL]) async throws -> [URL] {
+		let fm = FileManager.default
+		let root = fm.uniqueTemporaryDirectory("Picker")
+		do {
+			return try urls.enumerated().map { index, url in
+				let scoped = url.startAccessingSecurityScopedResource()
+				defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+				let directory = root.appendingPathComponent(String(index))
+				try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+				let file = directory.appendingPathComponent(url.lastPathComponent)
+				try fm.copyItem(at: url, to: file)
+				return file
+			}
+		} catch {
+			try? fm.removeItem(at: root)
+			throw error
+		}
+	}
+	#endif
 
 	static func export(_ urls: [URL], onFinish: (() -> Void)? = nil) {
 		guard !urls.isEmpty else { return }

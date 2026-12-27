@@ -34,11 +34,11 @@ struct ResetView: View {
 		message: String = "",
 		action: @escaping () throws -> Void
 	) {
-		DestructiveConfirm.present(title: title, message: message) {
+		Confirmation.present(title, message: message, choices: [.init(title: .localized("Reset")) {
 			do { try action() }
 			catch { Toast.error(error.localizedDescription, duration: .sticky); return }
 			UIApplication.shared.suspendAndReopen()
-		}
+		}])
 	}
 }
 
@@ -52,6 +52,7 @@ extension ResetView {
 					Self.clearWorkCache()
 				}
 			}
+			.settingsAnchor(.localized("Reset Work Cache"))
 			
 			Button(.localized("Reset Network Cache"), systemImage: "xmark.rectangle.portrait") {
 				Self.resetAlert(
@@ -61,6 +62,7 @@ extension ResetView {
 					Self.clearNetworkCache()
 				}
 			}
+			.settingsAnchor(.localized("Reset Network Cache"))
 		}
 	}
 	
@@ -75,6 +77,7 @@ extension ResetView {
 					try Self.resetSources()
 				}
 			}
+			.settingsAnchor(.localized("Reset Sources"))
 			
 			Button(.localized("Reset Signed Apps"), systemImage: "xmark.circle") {
 				Self.resetAlert(
@@ -84,6 +87,7 @@ extension ResetView {
 					Self.deleteSignedApps()
 				}
 			}
+			.settingsAnchor(.localized("Reset Signed Apps"))
 			
 			Button(.localized("Reset Imported Apps"), systemImage: "xmark.circle") {
 				Self.resetAlert(
@@ -93,6 +97,7 @@ extension ResetView {
 					Self.deleteImportedApps()
 				}
 			}
+			.settingsAnchor(.localized("Reset Imported Apps"))
 
 			Button(.localized("Reset Tweaks"), systemImage: "xmark.circle") {
 				Self.resetAlert(
@@ -102,6 +107,7 @@ extension ResetView {
 					Self.resetTweaks()
 				}
 			}
+			.settingsAnchor(.localized("Reset Tweaks"))
 
 			Button(.localized("Reset Certificates"), systemImage: "xmark.circle") {
 				Self.resetAlert(
@@ -111,6 +117,7 @@ extension ResetView {
 					Self.resetCertificates()
 				}
 			}
+			.settingsAnchor(.localized("Reset Certificates"))
 		}
 	}
 	
@@ -122,15 +129,20 @@ extension ResetView {
 			}
 			Button(.localized("Reset Settings"), systemImage: "xmark.octagon") {
 				Self.resetAlert(title: .localized("Reset Settings")) {
+					// The library stays, so it still has to know which apps are empty
+					let offloaded = UserDefaults.standard.stringArray(forKey: AppOffload.key)
 					Self.resetUserDefaults()
+					UserDefaults.standard.set(offloaded, forKey: AppOffload.key)
 				}
 			}
+			.settingsAnchor(.localized("Reset Settings"))
 			
 			Button(.localized("Reset All"), systemImage: "xmark.octagon") {
 				Self.resetAlert(title: .localized("Reset All")) {
 					try Self.resetAll()
 				}
 			}
+			.settingsAnchor(.localized("Reset All"))
 		}
 		.foregroundStyle(.red)
 	}
@@ -184,6 +196,7 @@ extension ResetView {
 		}
 		Storage.shared.clearContext(request: CertificatePair.fetchRequest())
 		try? FileManager.default.removeFileIfNeeded(at: FileManager.default.certificates)
+		CertificateReminders.reschedule()
 	}
 	
 	@MainActor static func resetUserDefaults() {

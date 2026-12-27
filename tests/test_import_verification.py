@@ -14,6 +14,10 @@ def test_import_verification():
     archive = (HANDLERS / "ArchiveExtraction.swift").read_text()
     storage = (HANDLERS / "AppFileHandler.swift").read_text()
     signer = (HANDLERS / "SigningHandler.swift").read_text()
+    observable = ROOT / "RyukSign/Backend/Observable"
+    offload = (observable / "AppOffload.swift").read_text()
+    history = (observable / "InstallHistory.swift").read_text()
+    origins = (ROOT / "RyukSign/Backend/Storage/AppOrigins.swift").read_text().replace("URL.applicationSupportDirectory", "URL(fileURLWithPath: CommandLine.arguments[1])")
     fixture = r'''
 import Foundation
 import OSLog
@@ -52,7 +56,12 @@ struct Queued { let base: Row }
 @MainActor class InstallQueue { static let shared = InstallQueue(); var apps = [Queued]() }
 enum BatchJobRunner { static let protectedAppIDs = Set<String>() }
 ''' + declaration(storage, "@MainActor enum LibraryReplacement").replace("UserDefaults.standard", "fixtureDefaults") + r'''
-class Download { enum Action { case keep, sign, install; static let current = Self.keep }; var action: Action?; var isCancelled = false }
+class Download {
+ enum Action { case keep, sign, install; static let current = Self.keep }; var action: Action?; var isCancelled = false
+ var iconURL: URL?, origin: AppOrigin?, expectation: ImportExpectation?
+ let url = URL(string:"https://example.org/app.ipa")!, onlyArchiving = false
+''' + declaration((observable / "Download.swift").read_text(), "var libraryOrigin:") + r'''
+}
 @MainActor final class Import {
  let _uuid: String, _download: Download?
  let addToDatabase: () throws -> AppInfoPresentable
@@ -66,7 +75,38 @@ extension Bundle { var name: String? { nil }; var version: String? { nil }; var 
 extension FileManager { func getPath(in dir: URL, for ext: String) -> URL? { dir.appendingPathComponent("Test.app") } }
 enum SigningFileHandlerError: Error { case appNotFound }
 enum PublicAcquisition { static func copy(from: String?, to: String) {} }
-class AppOrigins { static let shared = AppOrigins(); func copy(from: String?, to: String) {} }
+''' + origins + "\n" + declaration(history, "struct InstallRecord:") + r'''
+extension AppInfoPresentable { var name: String? { "Test" }; var originalIdentifier: String? { identifier } }
+struct Certificate { let nickname: String? }
+struct Source { let identifier: String?, name: String?, sourceURL: URL? }
+extension Storage {
+ func getCertificate(from app: AppInfoPresentable) -> Certificate? { nil }
+ func getSources() -> [Source] { [] }
+}
+enum Toast { static func error(_ error: String) { fatalError(error) } }
+struct OffloadedError: Error {}
+extension String { static func localized(_ value: String) -> String { value } }
+@MainActor class DownloadManager {
+ static let shared = DownloadManager()
+ var latest: Download?
+ func startDownload(from url: URL, appName: String?, origin: AppOrigin, expectation: ImportExpectation? = nil) -> Download {
+  let download = Download(); download.expectation = expectation; latest = download; return download
+ }
+}
+@MainActor class Redownload {
+ static let _iconName = "icon", _limit = 500
+ var records = [InstallRecord]()
+ var _icons: Redownload { self }
+ var objectWillChange: Redownload { self }
+ func send() {}
+ func remove(_ ids: [String]) {}
+ func save(from: URL, for id: String, completion: () -> Void) {}
+ func iconURL(for record: InstallRecord) -> URL { Storage.shared.root }
+ func _save() {}
+''' + "\n".join([declaration(offload, "func download("), declaration(offload, "private func _origin("),
+                  declaration(offload, "nonisolated private static func _icon("), declaration(history, "func record("),
+                  declaration(history, "func redownload(")]) + r'''
+}
 @MainActor final class Sign {
  let _fileManager = FileManager.default, _uuid: String, _app: Row, _options: Options
  let appCertificate: String? = nil, _originalBundleIdentifier: String? = nil, _appDescription: String? = nil
@@ -103,6 +143,21 @@ let fixtureDefaults = UserDefaults(suiteName: suite)!
   }
   let fields = ["CFBundleIdentifier":"org.fixture", "CFBundleShortVersionString":"2", "CFBundleVersion":"2"]
   let expected = ImportExpectation(bundleIdentifier:"org.fixture", shortVersion:"2", buildVersion:"2")
+  let original = Download(), row = Imported("2"), retry = Redownload()
+  original.origin = AppOrigin(source:"catalog",appID:"org.fixture",name:"Test",version:"2")
+  original.expectation = expected
+  original.expectation?.sha256 = String(repeating:"0",count:64)
+  AppOrigins.shared.set(original.libraryOrigin, for:row.uuid!)
+  retry.record(row, .installed)
+  let record = try JSONDecoder().decode(InstallRecord.self, from:JSONEncoder().encode(retry.records[0]))
+  for action in [{ retry.download(row) }, { retry.redownload(record) }] {
+   DownloadManager.shared.latest = nil
+   action()
+   let verification = DownloadManager.shared.latest?.expectation
+   precondition(verification == original.expectation, "Redownload dropped source verification")
+   do { try ImportVerification.verifyBytes(ipa, expected:verification?.sha256); fatalError("Accepted mismatched redownload") }
+   catch let notice as VerificationNotice { precondition(notice.rejected) }
+  }
   for key in fields.keys {
    for bad: String? in ["wrong", nil] {
     var info = fields; info[key] = bad; try plist(info, app)

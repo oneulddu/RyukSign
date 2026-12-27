@@ -111,7 +111,7 @@ enum RepositoryProvider: String, CaseIterable {
 struct RepositoryAttempt {
 	enum Access: Equatable { case anonymous, provider(RepositoryProvider, UUID), premium(String?, PremiumAuthority.AttemptKind) }
 	enum Representation: String { case raw = "application/vnd.github.raw+json", asset = "application/octet-stream", json = "application/vnd.github+json" }
-	let request: URLRequest
+	fileprivate(set) var request: URLRequest
 	let access: Access
 	let representation: Representation?
 	let isCacheable: Bool
@@ -145,8 +145,14 @@ struct RepositoryAttempt {
 
 struct RepositoryRequests {
 	private static let log = Logger(subsystem: "com.ryuksign.network", category: "RepositoryRequests")
-	let primary: RepositoryAttempt
+	private(set) var primary: RepositoryAttempt
 	var fallbacks: [RepositoryAttempt] = []
+	mutating func setUserAgent(_ userAgent: String) {
+		primary.request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+		for index in fallbacks.indices {
+			fallbacks[index].request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+		}
+	}
 	var generation = RepositoryProvider.generation
 	struct Context: Equatable {
 		let generation: UUID

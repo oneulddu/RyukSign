@@ -295,8 +295,8 @@ final class BackupManager {
 			case .updatePins:
 				guard let classification, let data = value as? Data, let pins = try? JSONDecoder().decode([String: AppOrigin].self, from: data) else { continue }
 				let clean = pins.filter { key, pin in
-					(restoring || classification.ordinaryIdentifiers.contains(pin.source)) &&
-						![key, pin.source, pin.appID, pin.name, pin.version].compactMap { $0 }.contains { classification.restrictedIdentifier($0) }
+					guard let source = pin.source, restoring || classification.ordinaryIdentifiers.contains(source) else { return false }
+					return ![key, source, pin.appID, pin.name, pin.version].compactMap { $0 }.contains { classification.restrictedIdentifier($0) }
 				}
 				settings[key] = try? JSONEncoder().encode(clean)
 			case .favorites, .exclusions:

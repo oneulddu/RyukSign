@@ -10,7 +10,7 @@ import Combine
 	@Published private(set) var requests: [Request] = []
 	func enqueue(_ intent: LocalIntent) { requests.append(.init(intent: intent)) }
 	func acknowledge(_ id: UUID) { if requests.first?.id == id { requests.removeFirst() } }
-	enum Choice: Equatable { case onboarding, destination(Request), release }
+	enum Choice: Equatable { case onboarding, destination(Request), release, crash(CrashReport) }
 	func next(ready: Bool, setup: Bool, update: Bool) -> Choice? {
 		guard ready else { return nil }
 		if setup { return .onboarding }
@@ -35,6 +35,7 @@ struct RootPresentation: ViewModifier {
 	@AppStorage(OnboardingState.key) private var onboarding = ""
 	@AppStorage(SelfUpdateManager.autoCheckKey) private var autoCheck = true
 	@State private var pairing = false
+	@State private var crash: CrashReport?
 	private var pairingActivity: AnyPublisher<Bool, Never> {
 		if #available(iOS 27, *) { return OnDevicePairing.shared.$state.map(\.isActive).removeDuplicates().eraseToAnyPublisher() }
 		return Just(false).eraseToAnyPublisher()
@@ -45,9 +46,10 @@ struct RootPresentation: ViewModifier {
 	}
 	func body(content: Content) -> some View {
 		content
+			.onAppear { if crash == nil { crash = CrashReporter.takeLastReport() } }
 			.onReceive(pairingActivity) { pairing = $0 }
 			.background {
-				SceneSheetSeat(choice: queue.next(ready: ready, setup: onboarding != OnboardingState.complete.rawValue,
+				SceneSheetSeat(choice: (ready && onboarding == OnboardingState.complete.rawValue ? crash.map(LocalNavigation.Choice.crash) : nil) ?? queue.next(ready: ready, setup: onboarding != OnboardingState.complete.rawValue,
 												 update: autoCheck && updater.presentUpdatePrompt && updater.automaticRelease != nil), make: { choice, close in
 					let host = UIHostingController(rootView: page(choice, close: close).environment(\.managedObjectContext, storage.context))
 					host.isModalInPresentation = choice == .onboarding
@@ -60,6 +62,7 @@ struct RootPresentation: ViewModifier {
 		case .onboarding: LocalOnboarding { onboarding = OnboardingState.complete.rawValue; close() }
 		case let .destination(request): LocalDestination(intent: request.intent, close: close, acknowledge: { queue.acknowledge(request.id) })
 		case .release: if let release = updater.automaticRelease { SelfUpdateSheet(release: release) }
+		case let .crash(report): CrashReportView(report: report).onAppear { crash = nil }
 		}
 	}
 }
@@ -124,8 +127,7 @@ private struct LocalDestination: View {
 			Group {
 				switch intent {
 				case .downloads:
-					DownloadOverlaySheetContent(downloadManager: .shared, isPresented: .init(get: { true }, set: { if !$0 { close() } }))
-						.navigationTitle("Downloads")
+					DownloadsView()
 				case .updates:
 					List {
 						if let release = updater.available {

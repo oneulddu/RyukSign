@@ -24,6 +24,8 @@ struct RyukSignApp: App {
     @StateObject private var selfUpdate = SelfUpdateManager.shared
     @StateObject private var remoteControl = RemoteControlCoordinator(auth: RemoteControlAuthStore(), library: RemoteControlLibrary())
     @ObservedObject private var storage = Storage.shared
+    @StateObject private var _downloads = DownloadsNavigator.shared
+    @AppStorage(DownloadDisplay.key) private var _downloadDisplay = DownloadDisplay.floating
 
     private var activeManualDownloads: [Download] {
         downloadManager.manualDownloads.filter { 
@@ -42,15 +44,16 @@ struct RyukSignApp: App {
     }
     
     init() {
+        CrashReporter.install()
         UserDefaults.standard.register(defaults: [
             "Feather.serverMethod": 0, // Fully Local signing
             "Feather.backgroundDownloadHeaderStartState": "collapsed",
             "Feather.showDownloadHeaderInSourcesTab": true,
-            "Feather.downloadDisplayMode": "floating", // Default to floating icon
 			"Feather.sourcesShowUpdatesAsTab": true,
-            "Feather.downloadOverlayTheme": "darkGrey",
-            "Feather.dynamicOverlaySize": true
+            "Feather.dynamicOverlaySize": true,
+            DownloadManager.keepRecentKey: true
         ])
+        Trash.purge()
 
         // Enable liquid glass on iOS 19+
         if #available(iOS 19.0, *) {
@@ -67,39 +70,36 @@ struct RyukSignApp: App {
     
     var body: some Scene {
         WindowGroup {
-            Group {
-                let downloadDisplayMode = UserDefaults.standard.string(forKey: "Feather.downloadDisplayMode") ?? "floating"
-
-                if downloadDisplayMode == "header" {
-                    VStack(spacing: 0) {
-                        // Single animation point for header presence
-                        if !activeManualDownloads.isEmpty || !activeNonManualDownloads.isEmpty {
-                            downloadHeaderContent
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                                .zIndex(1)
-                        }
-
-                        VariedTabbarView()
-                            .environment(\.managedObjectContext, storage.context)
-                            .environmentObject(tabSelection)
-                            .zIndex(0)
+            // One tab bar for every display mode, a second one would lose the open page when switching
+            VStack(spacing: 0) {
+                if _downloadDisplay == .header, !_downloads.isPageVisible {
+                    if hasActiveDownloads {
+                        downloadHeaderContent
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .zIndex(1)
                     }
-                    .animation(.spring(response: 0.4, dampingFraction: 0.8), value: hasActiveDownloads)
-                } else {
-                    ZStack {
-                        VariedTabbarView()
-                            .environment(\.managedObjectContext, storage.context)
-                            .environmentObject(tabSelection)
-                            .zIndex(0)
 
-                        // Floating download bubble and overlay (always present to handle its own animations)
-                        DownloadBubbleOverlayContainer(downloadManager: downloadManager)
+                    if !downloadManager.failedDownloads.isEmpty {
+                        FailedDownloadsHeaderView(downloadManager: downloadManager)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                             .zIndex(1)
                     }
                 }
+
+                VariedTabbarView()
+                    .environment(\.managedObjectContext, storage.context)
+                    .environmentObject(tabSelection)
+            }
+            .animation(.spring(response: 0.4, dampingFraction: 0.8), value: hasActiveDownloads)
+            .animation(.spring(response: 0.4, dampingFraction: 0.8), value: downloadManager.failedDownloads.isEmpty)
+            .animation(.spring(response: 0.4, dampingFraction: 0.8), value: _downloads.isPageVisible)
+            .overlay {
+                if _downloadDisplay == .floating {
+                    DownloadBubbleOverlay()
+                }
             }
             .overlay(alignment: .bottom) {
-                InstallQueuePill()
+                StatusPills()
             }
             .environmentObject(remoteControl)
             .environment(\.managedObjectContext, storage.context)
@@ -108,6 +108,9 @@ struct RyukSignApp: App {
             }
             .onChange(of: storage.isReady) { if $0 { appDelegate.prepareInstallation() } }
             .modifier(RemotePairingPresentation(coordinator: remoteControl))
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                WebManager.shared.didBecomeActive(reserving: remoteControl.reservedPorts)
+            }
             .onReceive(NotificationCenter.default.publisher(for: .heartbeatInvalidHost)) { _ in
                 DispatchQueue.main.async {
                     UIAlertController.showAlertWithOk(
@@ -117,13 +120,25 @@ struct RyukSignApp: App {
                 }
             }
             .onAppear {
-                if let style = UIUserInterfaceStyle(rawValue: UserDefaults.standard.integer(forKey: "Feather.userInterfaceStyle")) {
-                    UIApplication.topViewController()?.view.window?.overrideUserInterfaceStyle = style
+                UIApplication.topViewController()?.view.window?.tintColor = UIColor(Color.userTint)
+                ToastWindowManager.shared.ensure()
+                UIUserInterfaceStyle.saved.apply()
+
+                if storage.loadError == nil {
+                    CertificateReminders.reschedule()
                 }
 
-                UIApplication.topViewController()?.view.window?.tintColor = UIColor(Color.userTint)
+                if let error = storage.loadError {
+                    DispatchQueue.main.async {
+                        UIAlertController.showAlertWithOk(
+                            title: .localized("Library Unavailable"),
+                            message: .localized("Your apps and certificates are safe, but the library couldn't be opened. Free up storage and restart RyukSign.\n\n%@", arguments: error)
+                        )
+                    }
+                }
             }
             .onChange(of: scenePhase) { newPhase in
+                if newPhase != .inactive { Task { await WidgetManager.shared.refresh() } }
                 if newPhase == .active {
                     appDelegate.prepareInstallation()
                     Task { await selfUpdate.check(automatically: true) }
@@ -251,6 +266,22 @@ struct RyukSignApp: App {
 					]
 				)
 			}
+		} else if let route = url.scheme == "ryuksign" ? url.host.flatMap(AppRoute.init(rawValue:)) : nil {
+			route.open()
+		} else if url.scheme == "ryuksign" {
+			/// ryuksign://premium?key=RYK-XXXX-XXXX-XXXX
+			guard
+				url.host == "premium",
+				let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "key" })?.value,
+				let key = RyukSignAPI.normalizedKey(value)
+			else {
+				return
+			}
+
+			TabSelectionObserver.shared.open(.sources)
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+				PremiumPrompt.redeem(prefill: key)
+			}
 		} else {
 			let ext = url.pathExtension.lowercased()
 			if ext == "ipa" || ext == "tipa" {
@@ -287,7 +318,7 @@ struct RyukSignApp: App {
 				if let error = copyError {
 					UIAlertController.showErrorWithCopy(
 						title: .localized("Import Failed"),
-						message: "Could not copy the shared file into the app.\n\nFile: \(url.lastPathComponent)\nReason: \(error.localizedDescription)"
+						message: .localized("Could not copy the shared file into the app.\n\nFile: %@\nReason: %@", arguments: url.lastPathComponent, error.localizedDescription)
 					)
 					return
 				}
@@ -295,7 +326,7 @@ struct RyukSignApp: App {
 				if let error = coordinatorError {
 					UIAlertController.showErrorWithCopy(
 						title: .localized("Import Failed"),
-						message: "Could not read the shared file. The other app may have denied access.\n\nFile: \(url.lastPathComponent)\nReason: \(error.localizedDescription)"
+						message: .localized("Could not read the shared file. The other app may have denied access.\n\nFile: %@\nReason: %@", arguments: url.lastPathComponent, error.localizedDescription)
 					)
 					return
 				}
@@ -303,7 +334,7 @@ struct RyukSignApp: App {
 				guard FileManager.default.fileExists(atPath: destinationURL.path) else {
 					UIAlertController.showErrorWithCopy(
 						title: .localized("Import Failed"),
-						message: "The shared file could not be copied into the app. It may be inaccessible, or storage may be full.\n\nFile: \(url.lastPathComponent)"
+						message: .localized("The shared file could not be copied into the app. It may be inaccessible, or storage may be full.\n\nFile: %@", arguments: url.lastPathComponent)
 					)
 					return
 				}
@@ -337,6 +368,23 @@ struct RyukSignApp: App {
 		}
 	}
 
+	// Manual download to show progress in the header; completion reports the real outcome.
+	private func _importSharedApp(_ url: URL) {
+	_ = DownloadManager.shared.startArchive(from: url, id: "FeatherManualDownload_\(UUID().uuidString)", sharedCopyCleanup: {
+			try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+	}) { error in
+			if error is CancellationError { return }
+			if let error = error {
+				UIAlertController.showErrorWithCopy(
+					title: .localized("Import Failed"),
+					message: error.localizedDescription
+				)
+			} else {
+				Toast.success(.localized("Imported successfully"), systemImage: "square.and.arrow.down.fill")
+			}
+		}
+	}
+
 	/// Imports a tweak file shared into the app. Archives are unpacked and scanned for
 	/// injectables; everything else is added directly. Cleans up its temp copy afterwards.
 	private func _importSharedTweak(_ url: URL) {
@@ -363,7 +411,9 @@ struct RyukSignApp: App {
 			return
 		}
 
-		if ext == "zip" {
+		if ext == "zip", ZipListing.wrapsApps(destinationURL) {
+			_importSharedApp(destinationURL)
+		} else if ext == "zip" {
 			Task {
 				do {
 					let result = try await TweakExtractor.extract(fromZip: destinationURL)
@@ -418,7 +468,8 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
 		StorageManager.purgeStaleTemporary()
 		InstallCleanup.flush()
 		prepareInstallation()
-		FR.refreshSSLCertificatesIfStale()
+		InstallService.removeLegacyFiles()
+		InstallService.refreshIfStale()
 		_registerBackgroundTasks()
 
 		// Idempotent, no-op after first run.
@@ -426,8 +477,21 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
 
 		DownloadManager.shared.errorDelegate = self
 		PublicationController.shared.start()
+		AppRoute.installShortcuts()
+		WidgetManager.shared.start()
+		JobActivity.shared.start()
 
 		return true
+	}
+
+	func application(
+		_ application: UIApplication,
+		configurationForConnecting session: UISceneSession,
+		options: UIScene.ConnectionOptions
+	) -> UISceneConfiguration {
+		let configuration = UISceneConfiguration(name: nil, sessionRole: session.role)
+		configuration.delegateClass = SceneDelegate.self
+		return configuration
 	}
 	
 	func application(
@@ -460,6 +524,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
 		BGTaskScheduler.shared.register(forTaskWithIdentifier: PublicationController.taskID, using: .main) { task in
 			MainActor.assumeIsolated { PublicationController.shared.refresh(task as! BGAppRefreshTask) }
 		}
+        #if !targetEnvironment(macCatalyst)
         if #available(iOS 19.0, *) {
             // BGContinuedProcessingTask: user-initiated download that starts foreground, continues backgrounded.
             BGTaskScheduler.shared.register(
@@ -470,6 +535,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
                 self._handleContinuedProcessing(task: continuedTask)
             }
         }
+        #endif
 
         // BGProcessingTask: scheduled background downloads (iOS 16+).
         BGTaskScheduler.shared.register(
@@ -480,13 +546,14 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
         }
 
         BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: "ryuk.app.Feather.background.refresh",
+            forTaskWithIdentifier: WidgetManager.refreshTask,
             using: nil
         ) { task in
             self._handleBackgroundRefresh(task: task as! BGAppRefreshTask)
         }
     }
 	
+	#if !targetEnvironment(macCatalyst)
 	@available(iOS 19.0, *)
 	private func _handleContinuedProcessing(task: BGContinuedProcessingTask) {
         // Runs in background; DownloadManager already handles Live Activity updates.
@@ -523,15 +590,16 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
             task.setTaskCompleted(success: !wasExpired && DownloadManager.shared.downloads.isEmpty)
         }
     }
+	#endif
 
 	// iOS 17 and below.
 	private func _handleBackgroundDownload(task: BGProcessingTask) {
         task.expirationHandler = {
-            DownloadManager.shared.pauseAllDownloads()
+            DownloadManager.shared.pauseAllDownloads(byUser: false)
             task.setTaskCompleted(success: false)
         }
 
-        DownloadManager.shared.resumeAllDownloads()
+        DownloadManager.shared.resumeAllDownloads(byUser: false)
 
         let timeout: TimeInterval = 4 * 60
         let startTime = Date()
@@ -548,16 +616,21 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
     }
 	
 	private func _handleBackgroundRefresh(task: BGAppRefreshTask) {
-        task.expirationHandler = {
-            task.setTaskCompleted(success: false)
-        }
-
         // Schedule a processing task if downloads are still pending.
         if !DownloadManager.shared.downloads.isEmpty {
             _scheduleBackgroundDownloadTask()
         }
 
-        task.setTaskCompleted(success: true)
+        WidgetManager.scheduleRefresh()
+        let refresh = Task {
+            await WidgetManager.shared.refreshInBackground()
+            guard !Task.isCancelled else { return }
+            task.setTaskCompleted(success: true)
+        }
+        task.expirationHandler = {
+            refresh.cancel()
+            task.setTaskCompleted(success: false)
+        }
     }
 
     func _scheduleBackgroundDownloadTask() {
@@ -575,6 +648,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
     // iOS 19+: for active foreground downloads that may be backgrounded.
     @available(iOS 19.0, *)
     func submitContinuedProcessingTask() {
+        #if !targetEnvironment(macCatalyst)
         let activeDownloads = DownloadManager.shared.downloads.filter {
             $0.isActive || ($0.progress > 0 && $0.progress < 1.0)
         }
@@ -584,8 +658,8 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
         let count = activeDownloads.count
         let request = BGContinuedProcessingTaskRequest(
             identifier: "ryuk.app.Feather.background.download.continued",
-            title: "Downloading Apps",
-            subtitle: "Processing \(count) item(s)"
+            title: .localized("Downloading Apps"),
+            subtitle: .localized("Processing %lld items", arguments: count)
         )
 
         // .queue lets the task continue if backgrounded.
@@ -600,6 +674,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
         } catch {
             Logger.misc.error("Failed to submit BGContinuedProcessingTask: \(error.localizedDescription)")
         }
+        #endif
     }
 
 	func prepareInstallation() {

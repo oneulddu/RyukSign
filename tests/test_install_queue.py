@@ -42,7 +42,7 @@ finish = installer[
     installer.index("\n\t}", installer.index("\tprivate func _finish(")) + len("\n\t}")
 ]
 
-stubs = r'''
+stubs = (ROOT / "tests/job_activity_fixture.swift").read_text() + r'''
 import Foundation
 import SwiftUI
 
@@ -59,7 +59,7 @@ extension String {
 }
 extension Int64 { var formattedFileSize: String { ByteCountFormatter.string(fromByteCount: self, countStyle: .file) } }
 extension FileManager {
-    func allocatedSize(_ url: URL) -> Int64 {
+    func allocatedSize(at url: URL) -> Int64 {
         Int64(try! url.resourceValues(forKeys: [.fileAllocatedSizeKey]).fileAllocatedSize!)
     }
 }
@@ -89,11 +89,13 @@ struct UIImage {}
 struct CertificatePair {}
 struct Options {
     var post_deleteAppAfterSigned = false
+    var escapeScan = true
     func resolved(for app: AppInfoPresentable) -> Self { self }
 }
 enum FR {
     static func signPackageFile(_ app: AppInfoPresentable, using: Options, icon: UIImage?,
-                                certificate: CertificatePair?, completion: (Result<Signed, Error>) -> Void) {
+                                certificate: CertificatePair?, escapeReview: EscapeScanGate.Review,
+                                isCancelled: () -> Bool) async -> Result<Signed, Error> {
         fatalError("Install-only batch fixture")
     }
 }
@@ -128,6 +130,13 @@ enum Fixture {
     }
 }
 enum StorageManager { static func purgeCaches() {} }
+struct AppOffload {
+    static let shared = Self()
+    func contains(_ app: AppInfoPresentable) -> Bool { false }
+    func offload(_ apps: [AppInfoPresentable]) { fatalError("Unexpected offload") }
+}
+struct OffloadedError: Error {}
+enum Toast { static func error(_ message: String) { fatalError(message) } }
 @MainActor final class Scheduler {
     static let main = Scheduler()
     var pending: [() -> Void] = []
@@ -157,10 +166,12 @@ final class UIAlertAction {
 }
 enum UIAlertController {
     static var messages: [String] = []
+    static var onAlert: (() -> Void)?
     static var actions: [UIAlertAction] = []
     static func showAlert(_ presenter: UIViewController, title: String, message: String, actions: [UIAlertAction]) {
         messages.append(message)
         self.actions = actions
+        onAlert?()
     }
 }
 enum UIActivityViewController { static func show(activityItems: [URL]) {} }
@@ -187,18 +198,21 @@ final class ServerDouble { func stop() {} }
     var _progressTask: Task<Void, Never>?
     var _packageTask: Task<Void, Error>?
     init(app: AppInfoPresentable, isSharing: Bool = false) { self.app = app }
-    func start(completion: @escaping (Result<Outcome, Error>) -> Void) { _completion = completion }
+    var _progressObserver: Int?
+    var _runTask: Task<Void, Never>?
+    var isAwaitingPrompt = false
+    func start(remaining: Int, completion: @escaping (Result<Outcome, Error>) -> Void) { _completion = completion }
     func _disarmDeclineWatch() {}
     func complete(_ result: Result<Outcome, Error>) { _finish(result) }
 '''
 
 checks = r'''
 @main struct Check {
-    @MainActor static func main() {
-        do { try run() }
+    @MainActor static func main() async {
+        do { try await run() }
         catch { fputs("FAIL: \(error.localizedDescription)\n", stderr); exit(1) }
     }
-    @MainActor static func run() throws {
+    @MainActor static func run() async throws {
         let suite = "InstallQueueFixture.\(UUID().uuidString)"
         Fixture.defaults = UserDefaults(suiteName: suite)!
         defer { Fixture.defaults.removePersistentDomain(forName: suite) }
@@ -285,7 +299,7 @@ checks = r'''
         try expect(completedFailure.isFailed && completedFailure.failure?.message == "denied",
                    "Completed failure rendered as success")
 
-        Fixture.defaults.set(true, forKey: InstallCleanup.deleteKey)
+        Fixture.defaults.set(true, forKey: "Feather.deleteAppAfterInstall")
         Storage.shared.apps = [a, b, c]
         for app in [a, b, c] {
             try Data(app.uuid!.utf8).write(to: Fixture.directory.appendingPathComponent(app.uuid!))
@@ -317,15 +331,17 @@ checks = r'''
         batch = nil
         InstallCleanup.flush()
         try expect(Storage.shared.apps.compactMap(\.uuid) == ["b"], "Pending batch cleanup was lost")
-        Fixture.defaults.set(false, forKey: InstallCleanup.deleteKey)
+        Fixture.defaults.set("keep", forKey: InstallCleanup.signedAppKey)
         Fixture.defaults.set("ask", forKey: InstallCleanup.otherVersionsKey)
         Storage.shared.apps = [installed, a, b, c, newer]
         for app in Storage.shared.apps {
             try Data().write(to: Storage.shared.getUuidDirectory(for: app)!)
         }
         InstallCleanup.stage(installed)
-        InstallCleanup.flush()
-        try Scheduler.main.next()
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            UIAlertController.onAlert = { UIAlertController.onAlert = nil; ready.resume() }
+            InstallCleanup.flush()
+        }
         guard let delete = UIAlertController.actions.first(where: { $0.style == .destructive }),
               let confirm = delete.handler else { throw TestFailure(text: "Missing version cleanup confirmation") }
         queue.enqueue(b)

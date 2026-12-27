@@ -35,10 +35,13 @@ final class SigningHandler: NSObject {
 	private var _appDescription: String?
 	private var _didAddToDatabase = false
 	private(set) var signedApp: Signed?
+	
+	private let _escapeReview: EscapeScanGate.Review
 
-	init(app: AppInfoPresentable, options: Options = OptionsManager.shared.options) {
+	init(app: AppInfoPresentable, options: Options = OptionsManager.shared.options, escapeReview: EscapeScanGate.Review = .ask) {
 		self._app = app
 		self._options = options
+		self._escapeReview = escapeReview
 		self._appDescription = app.appDescription
 		self._uniqueWorkDir = _fileManager.temporaryDirectory
 			.appendingPathComponent("FeatherSigning_\(_uuid)", isDirectory: true)
@@ -66,7 +69,7 @@ final class SigningHandler: NSObject {
 
 		// Capture the original bundle id BEFORE any modifications (PPQ protection, etc.).
 		if let bundle = Bundle(url: movedAppURL) {
-			_originalBundleIdentifier = bundle.bundleIdentifier
+			_originalBundleIdentifier = _app.originalIdentifier ?? bundle.bundleIdentifier
 			Logger.misc.info("[\(self._uuid)] Captured original bundle ID: \(bundle.bundleIdentifier ?? "nil")")
 		}
 
@@ -156,6 +159,12 @@ final class SigningHandler: NSObject {
 		try await _removePresetFiles(for: movedAppPath)
 		try await _removeWatchIfNeeded(for: movedAppPath)
 
+		// RyukSign needs its own extensions, the VPN is one
+		if _options.removeExtensions, !BuiltInTunnel.isBundled(in: movedAppPath) {
+			SigningLog.shared.info(.localized("Removing app extensions"))
+			try await _removeFiles(for: movedAppPath, from: ["PlugIns", "Extensions", "Watch"])
+		}
+
 		if _options.experiment_supportLiquidGlass {
 			SigningLog.shared.info(.localized("Patching for Liquid Glass"))
 			try await _locateMachosAndChangeToSDK26(for: movedAppPath)
@@ -178,6 +187,10 @@ final class SigningHandler: NSObject {
 			}
 		}
 		
+		if _options.escapeScan {
+			try await EscapeScanGate.review(movedAppPath, appName: _options.appName ?? _app.name ?? movedAppPath.lastPathComponent, review: _escapeReview)
+		}
+
 		// iOS "26" (19) needs special treatment
 		try await _locateMachosAndFixupArm64eSlice(for: movedAppPath)
 		_logStep("arm64e fixup")
@@ -442,29 +455,27 @@ extension SigningHandler {
 		return nil
 	}
 
-	// Re-prefix every group with our team so the profile's wildcard authorizes them, give the app a
-	// unique default group, and drop Apple-managed groups (e.g. com.apple.token) the cert can't claim.
+	// Give the app a unique default group ahead of the rest.
 	private func _isolatedGroups(_ groups: [String], teamId: String, bundleId: String) -> [String] {
-		var result: [String] = []
+		_uniqued(["\(teamId).\(bundleId)"] + groups.compactMap { _rehomed($0, teamId: teamId, bundleId: bundleId) })
+	}
+
+	// Re-prefix with our team so the profile's wildcard authorizes it; Apple-managed groups (e.g. com.apple.token) are dropped since the cert can't claim them.
+	private func _rehomed(_ group: String, teamId: String, bundleId: String) -> String? {
+		let expanded = group.replacingOccurrences(of: "*", with: bundleId)
+		guard
+			let dot = expanded.firstIndex(of: "."),
+			_isTeamIdentifier(String(expanded[..<dot]))
+		else {
+			return nil
+		}
+		let suffix = String(expanded[expanded.index(after: dot)...])
+		return suffix.isEmpty ? nil : "\(teamId).\(suffix)"
+	}
+
+	private func _uniqued(_ groups: [String]) -> [String] {
 		var seen = Set<String>()
-
-		func append(_ group: String) {
-			if seen.insert(group).inserted { result.append(group) }
-		}
-
-		append("\(teamId).\(bundleId)")
-
-		for group in groups {
-			let expanded = group.replacingOccurrences(of: "*", with: bundleId)
-			guard let dot = expanded.firstIndex(of: ".") else { continue }
-			guard _isTeamIdentifier(String(expanded[..<dot])) else { continue }
-
-			let suffix = String(expanded[expanded.index(after: dot)...])
-			guard !suffix.isEmpty else { continue }
-			append("\(teamId).\(suffix)")
-		}
-
-		return result
+		return groups.filter { seen.insert($0).inserted }
 	}
 
 	private func _isTeamIdentifier(_ value: String) -> Bool {
@@ -484,7 +495,9 @@ extension SigningHandler {
 	private func _modifyDict(using infoDictionary: NSMutableDictionary, for image: UIImage, to app: URL) async throws {
 		let imageSizes = [
 			(width: 120, height: 120, name: "FRIcon60x60@2x.png"),
-			(width: 152, height: 152, name: "FRIcon76x76@2x~ipad.png")
+			(width: 180, height: 180, name: "FRIcon60x60@3x.png"),
+			(width: 152, height: 152, name: "FRIcon76x76@2x~ipad.png"),
+			(width: 167, height: 167, name: "FRIcon83.5x83.5@2x~ipad.png")
 		]
 		
 		for imageSize in imageSizes {
@@ -504,7 +517,7 @@ extension SigningHandler {
 		
 		let cfBundleIconsIpad: [String: Any] = [
 			"CFBundlePrimaryIcon": [
-				"CFBundleIconFiles": ["FRIcon60x60", "FRIcon76x76"],
+				"CFBundleIconFiles": ["FRIcon60x60", "FRIcon76x76", "FRIcon83.5x83.5"],
 				"CFBundleIconName": "FRIcon"
 			]
 		]
@@ -727,11 +740,11 @@ enum SigningFileHandlerError: Error, LocalizedError {
 	
 	var errorDescription: String? {
 		switch self {
-		case .appNotFound: "Unable to locate bundle path."
-		case .infoPlistNotFound: "Unable to locate info.plist path."
-		case .missingCertifcate: "No certificate was specified."
-		case .disinjectFailed: "Removing mach-O load paths failed."
-		case .signFailed: "Signing failed."
+		case .appNotFound: .localized("Unable to locate bundle path.")
+		case .infoPlistNotFound: .localized("Unable to locate info.plist path.")
+		case .missingCertifcate: .localized("No certificate was specified.")
+		case .disinjectFailed: .localized("Removing mach-O load paths failed.")
+		case .signFailed: .localized("Signing failed.")
 		}
 	}
 }

@@ -2,8 +2,6 @@
 //  ConditionalDownloadHeader.swift
 //  RyukSign
 //
-//  Extracted from DownloadHeaderView.swift for maintainability.
-//
 
 import SwiftUI
 import Foundation
@@ -102,6 +100,7 @@ struct MinimizedConditionalHeader: View {
                 ConditionalDownloadHeaderView.sessionState = .collapsed
             } label: {
                 Image(systemName: "chevron.down")
+                    .accessibilityLabel(String.localized("Hide Details"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -161,6 +160,8 @@ struct CollapsedConditionalHeader: View {
                         .font(.system(size: 10, weight: .semibold))
                 }
             }
+            .contentShape(Circle())
+            .onTapGesture { DownloadsNavigator.shared.open() }
 
             VStack(alignment: .leading, spacing: 2) {
                 if downloads.count == 1 {
@@ -194,6 +195,7 @@ struct CollapsedConditionalHeader: View {
                     ConditionalDownloadHeaderView.sessionState = .minimized
                 } label: {
                     Image(systemName: "chevron.up.circle.fill")
+                        .accessibilityLabel(String.localized("Hide Details"))
                         .font(.title3)
                         .foregroundStyle(.secondary)
                 }
@@ -204,6 +206,7 @@ struct CollapsedConditionalHeader: View {
                     ConditionalDownloadHeaderView.sessionState = .expanded
                 } label: {
                     Image(systemName: "chevron.down.circle.fill")
+                        .accessibilityLabel(String.localized("Show Details"))
                         .font(.title3)
                         .foregroundStyle(.secondary)
                 }
@@ -255,9 +258,7 @@ struct ExpandedConditionalHeader: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text(.localized("Background Downloads"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.secondary)
+                DownloadsPageLink(title: .localized("Background Downloads"))
 
                 Spacer()
 
@@ -269,6 +270,7 @@ struct ExpandedConditionalHeader: View {
                     }
                 } label: {
                     Image(systemName: isPaused ? "play.circle.fill" : "pause.circle.fill")
+                        .accessibilityLabel(String.localized(isPaused ? "Resume" : "Pause"))
                         .font(.title3)
                         .foregroundStyle(isPaused ? .green : .orange)
                 }
@@ -279,6 +281,7 @@ struct ExpandedConditionalHeader: View {
                     ConditionalDownloadHeaderView.sessionState = .collapsed
                 } label: {
                     Image(systemName: "chevron.up.circle.fill")
+                        .accessibilityLabel(String.localized("Hide Details"))
                         .font(.title3)
                         .foregroundStyle(.secondary)
                 }

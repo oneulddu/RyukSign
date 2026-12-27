@@ -27,7 +27,15 @@ struct SelfUpdateRelease: Identifiable, Equatable {
 	let isPrerelease: Bool
 	let isSemver: Bool
 
-	var isInstalled: Bool { SelfUpdateManager.compare(version, SelfUpdateManager.currentVersion) == .orderedSame }
+	enum Change { case update, reinstall, downgrade }
+	var change: Change {
+		switch SelfUpdateManager.compare(version, SelfUpdateManager.currentVersion) {
+		case .orderedDescending: .update
+		case .orderedSame: .reinstall
+		case .orderedAscending: .downgrade
+		}
+	}
+	var isInstalled: Bool { change == .reinstall }
 }
 
 enum SelfUpdatePhase: Equatable {
@@ -63,9 +71,9 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 		static let method = "Feather.selfUpdateMethod"
 	}
 
-	private var _downloadContinuation: CheckedContinuation<URL, Error>?
-	private var _progressHandler: ((Double) -> Void)?
 	private var _flow: Task<Void, Never>?
+	private var _downloadTask: URLSessionDownloadTask?
+	private var _isShown = false
 
 	private let now: () -> Date
 	private static let automaticInterval: TimeInterval = 5 * 60
@@ -121,7 +129,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	var isServerConfigured: Bool { serverBaseURL != nil }
 
 	var hasPairing: Bool {
-		FileManager.default.fileExists(atPath: HeartbeatManager.pairingFile())
+		InstallConnection.current.isPaired
 	}
 
 	var canSelfInstall: Bool {
@@ -282,14 +290,27 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	/// One cancellable task per run, cancelling on sheet dismiss stops the poll republishing
 	@MainActor
 	func beginUpdate(to release: SelfUpdateRelease) {
-		_flow?.cancel()
+		cancelFlow()
 		_flow = Task { await performUpdate(to: release) }
 	}
 
 	@MainActor
-	func endFlow() {
+	func setShown(_ isShown: Bool) {
+		_isShown = isShown
+		if !isShown, phase != .installing { endFlow() }
+	}
+
+	@MainActor
+	private func cancelFlow() {
 		_flow?.cancel()
 		_flow = nil
+		_downloadTask?.cancel()
+		_downloadTask = nil
+	}
+
+	@MainActor
+	func endFlow() {
+		cancelFlow()
 		if case .failed = phase {} else {
 			phase = .idle
 			installProgress = 0
@@ -297,7 +318,8 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	}
 
 	@MainActor
-	func performUpdate(to release: SelfUpdateRelease) async {
+	private func performUpdate(to release: SelfUpdateRelease) async {
+		guard !Task.isCancelled else { return }
 		guard canSelfInstall else {
 			let message: String = method == .server
 				? .localized("The updater server isn't available in this build.")
@@ -319,22 +341,31 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 			expirationBody: .localized("The update will continue when you reopen the app")
 		)
 		keepAlive.start()
-		defer { keepAlive.stop() }
+		defer {
+			keepAlive.stop()
+			if !Task.isCancelled, !_isShown {
+				if case .failed(let message) = phase { Toast.error(message) }
+				phase = .idle
+			}
+		}
 
 		do {
 			switch method {
 			case .server:
 				let installed = try await installViaServer(release: release, certificate: certificate)
+				try Task.checkCancellation()
 				phase = installed ? .done : .idle
 			case .idevice:
 				try await installViaIDevice(release: release, certificate: certificate)
+				try Task.checkCancellation()
 				phase = .done
 			}
-		} catch is CancellationError {
-			phase = .idle
-		} catch let error as URLError where error.code == .cancelled {
-			phase = .idle
 		} catch {
+			guard !Task.isCancelled else { return }
+			if error is CancellationError || (error as? URLError)?.code == .cancelled {
+				phase = .idle
+				return
+			}
 			let reason = Self.describe(error)
 			Logger.misc.error("Self-update failed: \(reason)")
 			FileLogger.error("Failed: version=\(release.version) — \(reason)", category: "update")
@@ -359,6 +390,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	private func installViaServer(release: SelfUpdateRelease, certificate: CertificatePair) async throws -> Bool {
 		phase = .signing
 		let installURL = try await requestServerSign(version: release.version, certificate: certificate)
+		try Task.checkCancellation()
 		phase = .installing
 		guard await UIApplication.shared.open(installURL) else { return false }
 		return await pollInstallProgress()
@@ -398,21 +430,24 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 
 		phase = .downloading(0)
 		let ipa = try await download(from: url)
+		defer { try? FileManager.default.removeItem(at: ipa) }
+		try Task.checkCancellation()
 
 		phase = .importing
 		let imported = try await withCheckedThrowingContinuation { (c: CheckedContinuation<AppInfoPresentable, Error>) in
 			FR.handlePackageFile(ipa, policy: .userImport) { c.resume(with: $0) }
 		}
-		try? FileManager.default.removeItem(at: ipa)
 
 		// A self-update must not leave its temp import/signed entries in the Library, whatever the outcome.
 		var scratch: [AppInfoPresentable] = [imported]
 		defer { scratch.forEach { Storage.shared.deleteApp(for: $0) } }
+		try Task.checkCancellation()
 
 		phase = .signing
 		var options = OptionsManager.shared.options
 		options.signingOption = .default
 		options.appIdentifier = Bundle.main.bundleIdentifier
+		options.removeExtensions = false
 		// A rebuild is tagged X.Y.Z-rN; writing that tag as the version would make
 		// this app non-semver and stop it from ever seeing a later release.
 		options.appVersion = release.version.split(separator: "-").first.map(String.init) ?? release.version
@@ -422,6 +457,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 			}
 		}
 		scratch.append(signed)
+		try Task.checkCancellation()
 
 		phase = .installing
 		let viewModel = InstallerStatusViewModel(isIdevice: true)
@@ -433,8 +469,14 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 		scratch.forEach { Storage.shared.deleteApp(for: $0) }
 		scratch.removeAll()
 
-		let proxy = InstallationProxy(viewModel: viewModel)
-		try await proxy.install(at: package.url, suspend: true)
+		if InstallConnection.current == .direct {
+			try await InstallConnection.connectDirectly()
+		} else if LoopbackVPN.shouldAutoConnect, !(await LoopbackVPN.ensureConnected()) {
+			throw NSError(domain: "SelfUpdate", code: -7, userInfo: [NSLocalizedDescriptionKey: LoopbackVPN.notConnectedMessage])
+		}
+		try await BuiltInTunnel.shared.keepingAwake {
+			try await InstallationProxy(viewModel: viewModel).install(at: package.url, suspend: true)
+		}
 	}
 
 	// MARK: - Server signing
@@ -522,7 +564,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 				(data, response) = try await URLSession.shared.upload(for: request, from: body, delegate: NoSignRedirects())
 			} catch {
 				lastError = error
-				if attempt == 0 { try? await Task.sleep(nanoseconds: 2_000_000_000); continue }
+				if attempt == 0 { try await Task.sleep(nanoseconds: 2_000_000_000); continue }
 				throw error
 			}
 
@@ -545,7 +587,7 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 
 			let transient = [500, 502, 503].contains(status)
 			if transient && attempt == 0 {
-				try? await Task.sleep(nanoseconds: 2_000_000_000)
+				try await Task.sleep(nanoseconds: 2_000_000_000)
 				continue
 			}
 			throw lastError
@@ -569,44 +611,33 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 
 	// MARK: - Download
 
+	@MainActor
 	private func download(from url: URL) async throws -> URL {
-		let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-		_progressHandler = { [weak self] progress in
-			Task { @MainActor in self?.phase = .downloading(progress) }
+		var observation: NSKeyValueObservation?
+		defer {
+			observation?.invalidate()
+			if !Task.isCancelled { _downloadTask = nil }
 		}
 		return try await withCheckedThrowingContinuation { continuation in
-			_downloadContinuation = continuation
-			session.downloadTask(with: url).resume()
+			let task = URLSession.shared.downloadTask(with: url) { location, _, error in
+				continuation.resume(with: Result {
+					if let error { throw error }
+					guard let location else { throw URLError(.cannotCreateFile) }
+					let destination = FileManager.default.temporaryDirectory.appendingPathComponent("SelfUpdate-\(UUID().uuidString).ipa")
+					try FileManager.default.moveItem(at: location, to: destination)
+					return destination
+				})
+			}
+			_downloadTask = task
+			observation = task.progress.observe(\.fractionCompleted) { [weak self, weak task] progress, _ in
+				let fraction = progress.fractionCompleted
+				Task { @MainActor in
+					guard let self, let task, self._downloadTask === task else { return }
+					self.phase = .downloading(fraction)
+				}
+			}
+			task.resume()
 		}
-	}
-}
-
-extension SelfUpdateManager: URLSessionDownloadDelegate {
-	func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-					didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-		guard totalBytesExpectedToWrite > 0 else { return }
-		_progressHandler?(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
-	}
-
-	func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-		let dest = FileManager.default.temporaryDirectory
-			.appendingPathComponent("SelfUpdate-\(downloadTask.taskIdentifier).ipa")
-		try? FileManager.default.removeItem(at: dest)
-		do {
-			try FileManager.default.moveItem(at: location, to: dest)
-			_downloadContinuation?.resume(returning: dest)
-		} catch {
-			_downloadContinuation?.resume(throwing: error)
-		}
-		_downloadContinuation = nil
-		session.invalidateAndCancel()
-	}
-
-	func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-		guard let error else { return }
-		_downloadContinuation?.resume(throwing: error)
-		_downloadContinuation = nil
-		session.invalidateAndCancel()
 	}
 }
 

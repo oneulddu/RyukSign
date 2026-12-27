@@ -11,7 +11,12 @@ import SwiftUI
 @main
 struct RyukSignWidgetExtensionBundle: WidgetBundle {
     var body: some Widget {
-        DownloadLiveActivity()
+        OverviewWidget()
+        CertificateWidget()
         UpdatesWidget()
+        DownloadsWidget()
+        VPNWidget()
+        DownloadLiveActivity()
+        if #available(iOS 18.0, *) { VPNControl() }
     }
 }

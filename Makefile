@@ -4,11 +4,10 @@ SCHEMES := RyukSign
 TMP := $(TMPDIR)/$(NAME)
 STAGE := $(TMP)/stage
 APP := $(TMP)/Build/Products/Release-$(PLATFORM)
-CERT_JSON_URL := https://ryuksign-install.ryuksign.workers.dev/pack.json
 REVISION ?= 0
 export REVISION
 
-.PHONY: all deps clean $(SCHEMES)
+.PHONY: all clean maccatalyst $(SCHEMES)
 
 all: $(SCHEMES)
 
@@ -17,20 +16,12 @@ clean:
 	rm -rf packages
 	rm -rf Payload
 
-deps:
-	rm -rf deps || true
-	mkdir -p deps
-
-	@if curl -fsSL "$(CERT_JSON_URL)" -o cert.json; then \
-	    jq -r '.cert, .ca' cert.json > deps/server.crt; \
-	    jq -rj '.key1, .key2' cert.json > deps/server.pem; \
-	    jq -r '.info.domains.commonName' cert.json > deps/commonName.txt; \
-	else \
-	    echo "warning: $(CERT_JSON_URL) unavailable, building without a bundled certificate"; \
-	fi
-
-$(SCHEMES): deps
+$(SCHEMES) maccatalyst: validate-revision
+.PHONY: validate-revision
+validate-revision:
 	@case "$$REVISION" in ''|0?*|*[!0-9]*) echo "REVISION must be 0 or a positive decimal integer" >&2; exit 1;; esac
+
+$(SCHEMES):
 	xcodebuild \
 	    -project RyukSign.xcodeproj \
 	    -scheme "$@" \
@@ -40,7 +31,10 @@ $(SCHEMES): deps
 	    -derivedDataPath $(TMP) \
 	    -skipPackagePluginValidation \
 	    CODE_SIGNING_ALLOWED=NO \
-	    ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=NO
+	    ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=NO \
+	    SUPPORTS_MACCATALYST=NO \
+	    COMPILER_INDEX_STORE_ENABLE=NO \
+	    DEBUG_INFORMATION_FORMAT=dwarf
 
 	rm -rf Payload
 	rm -rf $(STAGE)/
@@ -52,10 +46,29 @@ $(SCHEMES): deps
 	chmod -R 0755 "$(STAGE)/Payload/$@.app"
 	codesign --force --sign - --timestamp=none "$(STAGE)/Payload/$@.app"
 
-	cp deps/* "$(STAGE)/Payload/$@.app/" || true
-
 	rm -rf "$(STAGE)/Payload/$@.app/_CodeSignature"
 	ln -sf "$(STAGE)/Payload" Payload
 	
 	mkdir -p packages
 	zip -r9 "packages/$@.ipa" Payload
+
+maccatalyst:
+	xcodebuild \
+	    -project RyukSign.xcodeproj \
+	    -scheme $(NAME) \
+	    -configuration Release \
+	    -destination "generic/platform=macOS,variant=Mac Catalyst" \
+	    -derivedDataPath $(TMP)/maccatalyst \
+	    -skipPackagePluginValidation \
+	    CODE_SIGNING_ALLOWED=NO
+
+	rm -rf $(STAGE)/Catalyst
+	mkdir -p $(STAGE)/Catalyst
+	cp -R "$(TMP)/maccatalyst/Build/Products/Release-maccatalyst/$(NAME).app" "$(STAGE)/Catalyst/"
+	plutil -insert RyukSignRevision -string "$$REVISION" "$(STAGE)/Catalyst/$(NAME).app/Contents/Info.plist"
+	codesign --force --deep --sign - --timestamp=none \
+	    --entitlements "RyukSign/Supporting Files/RyukSign-Catalyst.entitlements" \
+	    "$(STAGE)/Catalyst/$(NAME).app"
+
+	mkdir -p packages
+	ditto -c -k --sequesterRsrc --keepParent "$(STAGE)/Catalyst/$(NAME).app" "packages/$(NAME)_Catalyst.zip"
