@@ -80,7 +80,7 @@ struct SigningOptionsView: View {
 			}
 		} footer: {
 			VStack(alignment: .leading, spacing: 6) {
-				Text(.localized("Protects against the bad_query, worse_query and hotd0g exploits. The guard keeps App Groups working but turns off Add to Siri, and an app built to get around it still can. Removing App Groups fully blocks worse_query, but breaks widgets and extensions that share data."))
+				Text(.localized("Protects against the bad_query, worse_query, hotd0g and Terminus exploits. The guard keeps App Groups working but turns off Add to Siri, and an app built to get around it still can. Removing App Groups fully blocks worse_query, but breaks widgets and extensions that share data."))
 				Text(.localized("Scan Before Signing checks every binary for code these exploits use, including code built to get around the guard."))
 			}
 		}
@@ -191,6 +191,21 @@ struct SigningOptionsView: View {
 		}
 		
 		NBSection(.localized("Removal")) {
+			if temporaryOptions == nil {
+				NavigationLink(destination: AlwaysRemoveView(names: $options.alwaysRemove)) {
+					Label {
+						HStack(spacing: 8) {
+							Text(.localized("Always Remove"))
+							NewTag(setting: "alwaysRemove")
+						}
+					} icon: {
+						Image(systemName: "minus.circle")
+					}
+				}
+				.badge(options.alwaysRemove.count)
+				.settingsAnchor(.localized("Always Remove"))
+			}
+
 			_toggle(
 				.localized("Remove URL Scheme"),
 				systemImage: "ellipsis.curlybraces",

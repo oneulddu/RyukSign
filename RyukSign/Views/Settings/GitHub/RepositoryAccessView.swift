@@ -5,10 +5,9 @@ struct RepositoryAccessView: View {
 
 	var body: some View {
 		Form {
-			ForEach(RepositoryProvider.allCases, id: \.self) { provider in
-				TokenSection(provider: provider)
-				if provider == .github { GitHubStatusSection(status: gitHubStatus) }
-			}
+			NavigationLink(String.localized("GitHub Tokens")) { GitHubTokensView() }
+			GitHubStatusSection(status: gitHubStatus)
+			TokenSection()
 		}
 		.navigationTitle("Repository Access")
 		.task { await gitHubStatus.refresh() }
@@ -70,7 +69,7 @@ struct RepositoryAccessView: View {
 	}
 
 	private struct TokenSection: View {
-		let provider: RepositoryProvider
+		let provider = RepositoryProvider.gitlab
 		@State private var input = ""
 		@State private var saved = false
 		@State private var issue: String?
@@ -82,11 +81,11 @@ struct RepositoryAccessView: View {
 				Button(saved ? "Replace Token" : "Save Token") { update(input.trimmingCharacters(in: .whitespacesAndNewlines)) }
 					.disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 				if saved { Button("Remove Token", role: .destructive) { update(nil) } }
-				Link(destination: provider.tokenCreationURL) {
+				Link(destination: URL(string: "https://gitlab.com/-/user_settings/personal_access_tokens")!) {
 					Label(String.localized("Create a Token on %@", arguments: provider.rawValue), systemImage: "arrow.up.right.square")
 				}
 			} header: { Text(provider.rawValue) } footer: {
-				if let issue { Text(verbatim: issue) } else { Text(provider == .github ? LocalizedStringKey("Use a fine-grained token with read-only Contents access to your repositories. Stored only in this device’s Keychain.") : "Use a gitlab.com token with read_api access. Stored only in this device’s Keychain.") }
+				if let issue { Text(verbatim: issue) } else { Text("Use a gitlab.com token with read_api access. Stored only in this device’s Keychain.") }
 			}.onAppear { saved = provider.token != nil }
 		}
 
@@ -97,15 +96,6 @@ struct RepositoryAccessView: View {
 				saved = token != nil
 				issue = nil
 			} catch { issue = error.localizedDescription }
-		}
-	}
-}
-
-private extension RepositoryProvider {
-	var tokenCreationURL: URL {
-		switch self {
-		case .github: URL(string: "https://github.com/settings/tokens")!
-		case .gitlab: URL(string: "https://gitlab.com/-/user_settings/personal_access_tokens")!
 		}
 	}
 }

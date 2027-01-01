@@ -72,6 +72,7 @@ final class PremiumManager: ObservableObject {
 		sourceCount = Storage.shared.getSources().filter { source in
 			source.sourceURL.map { RyukSignAPI.isPremiumSource($0) } ?? false
 		}.count
+		SourceCollections.shared.refreshCuration()
 	}
 
 	func redeem(key: String) async throws -> Int {
@@ -134,7 +135,7 @@ final class PremiumManager: ObservableObject {
 		guard let endpoint = URL(string: RyukSignAPI.apiURLsEndpoint) else { throw PremiumError.unavailable }
 
 		var request = URLRequest(url: endpoint)
-		request.setValue(uuid, forHTTPHeaderField: "ryukSignUUID")
+		request.setValue(uuid, forHTTPHeaderField: RyukSignAPI.authHeader)
 		return request
 	}
 

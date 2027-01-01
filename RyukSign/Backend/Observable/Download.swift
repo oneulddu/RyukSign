@@ -18,9 +18,14 @@ class Download: Identifiable, @unchecked Sendable {
 	@Published var isPaused: Bool = false
 	@Published var isImporting: Bool = false
 	@Published var isSigning: Bool = false
+	@Published var note: String?
 
 	/// Network drops resume on their own, this one waits for the user
 	var isPausedByUser = false
+	var retries = 0
+	var repositoryGeneration: UUID?
+	/// Getting further than this makes the next lost connection a new one
+	var bytesWhenLost: Int64 = 0
 
 	var phase: DownloadPhase {
 		if isSigning { return .signing }

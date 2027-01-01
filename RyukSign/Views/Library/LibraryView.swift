@@ -253,7 +253,7 @@ struct LibraryView: View {
                 }
                 .fullScreenCover(item: $_selectedSigningAppPresenting) { app in
                     SigningView(app: app.base)
-                        .compatNavigationTransition(id: app.base.uuid ?? "", ns: _namespace)
+                        .compatNavigationTransition(id: app.id, ns: _namespace)
                 }
                 .urlImportAlert(isPresented: $_isDownloadingPresenting)
                 .onChange(of: _editMode) { mode in

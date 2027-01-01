@@ -217,27 +217,39 @@ final class BackupManager {
 		}
 	}
 
-	private static let _settingPrefixes: [String: [SettingGroup: Set<String>]] = [
+	private static let _settingPrefixes: [String: [(group: SettingGroup, policy: SettingPolicy, keys: Set<String>)]] = [
 		"Feather.": [
-			.appearance: ["backgroundDownloadHeaderStartState", "downloadDisplayMode", "downloadHeaderState", "downloadOverlayTheme",
-				"dynamicOverlaySize", "shouldChangeIconsBasedOffStyle", "shouldTintIcons", "showDownloadHeaderInSourcesTab",
+			(.appearance, .preference, ["backgroundDownloadHeaderStartState", "downloadDisplayMode", "downloadHeaderState", "downloadOverlayTheme",
+				"dynamicOverlaySize", "hiddenMenuActions", "shouldChangeIconsBasedOffStyle", "shouldTintIcons", "showDownloadHeaderInSourcesTab",
 				"showLibraryUpdateBadge", "showSourcesUpdateBadge", "showTweaksTab", "storeCellAppearance", "tabBarPreferences",
-				"tabCustomization", "userInterfaceStyle", "userTintColor"],
-			.library: ["autoSignAfterImport", "clearCacheAfterInstall", "compressionLevel", "deleteAppAfterInstall", "installationMethod",
+				"tabCustomization", "userInterfaceStyle", "userTintColor"]),
+			(.library, .preference, ["autoSignAfterImport", "clearCacheAfterInstall", "compressionLevel", "deleteAppAfterInstall", "installationMethod",
 				"ipFix", "library.collapseImported", "library.collapseSigned", "replaceOlderOnImport", "replaceSameVersion",
-				"replaceSignedCopies", "serverMethod", "sortAscending", "sortOptionRawValue", "storageSort", "tweakSort", "useShareSheetForArchiving"],
-			.sources: ["selfUpdateAutoCheck", "selfUpdateIgnored", "selfUpdateMethod", "shouldStar", "skippedUpdateBundleIDs",
-				"sourcesShowUpdatesAsTab", "sourcesTabShowAllReposDirectly"]
+				"replaceSignedCopies", "serverMethod", "sortAscending", "sortOptionRawValue", "storageSort", "tweakSort", "useShareSheetForArchiving"]),
+			(.sources, .preference, ["selfUpdateAutoCheck", "selfUpdateIgnored", "selfUpdateMethod", "shouldStar",
+				"sourcesShowUpdatesAsTab", "sourcesTabShowAllReposDirectly"]),
+			(.sources, .skippedUpdates, ["skippedUpdateBundleIDs"])
 		],
 		"RyukSign.": [
-			.appearance: ["appearance"],
-			.library: ["archiveBackend", "autoShowSigningLogs", "cleanupNewerVersions", "cleanupOlderVersions", "cleanupSameVersion",
-				"detectFailedInstalls", "libraryShowsUpdates", "olderVersionsAfterInstall", "olderVersionsScope", "useLastExportLocation"],
-			.sources: ["cacheSources", "checkUpdatesOnLaunch", "excludedSourceIdentifiers", "favoriteSources", "github.showPrereleases",
-				"githubRepositories", "groupUpdatesByApp", "showsUpdateAll", "sourceRefresh", "sourcesCombinedNews", "sourcesShowAppCount",
-				"sourcesSort", "sourcesSortAscending", "updatePins", "updateSingleSourceDirectly", "updateToNewest"]
+			(.appearance, .preference, ["appearance"]),
+			(.library, .preference, ["archiveBackend", "autoShowSigningLogs", "cleansApps", "filesSort", "cleanupNewerVersions", "cleanupOlderVersions", "cleanupSameVersion",
+				"detectFailedInstalls", "libraryShowsUpdates", "olderVersionsAfterInstall", "olderVersionsScope", "useLastExportLocation"]),
+			(.library, .alwaysRemove, ["alwaysRemove"]),
+			(.sources, .preference, ["cacheSources", "checkUpdatesOnLaunch", "github.showPrereleases",
+				"curatedCatalog", "premiumFilter.mode", "premiumFilter.limit", "premiumFilter.since",
+				"groupUpdatesByApp", "showsUpdateAll", "sourceRefresh", "sourcesCombinedNews", "sourcesShowAppCount",
+				"sourcesSort", "sourcesSortAscending", "updateSingleSourceDirectly", "updateToNewest"]),
+			(.sources, .sourceIdentifiers, ["favoriteSources", "excludedSourceIdentifiers"]),
+			(.sources, .sourceFilters, ["sourceFilters"]),
+			(.sources, .hiddenApps, ["hiddenApps"]),
+			(.sources, .updatePins, ["updatePins"]),
+			(.sources, .gitHubRepositories, ["githubRepositories"])
 		]
 	]
+
+	private enum SettingPolicy {
+		case preference, skippedUpdates, alwaysRemove, sourceIdentifiers, sourceFilters, hiddenApps, updatePins, gitHubRepositories
+	}
 
 	enum SettingGroup: CaseIterable {
 		case appearance, library, sources
@@ -251,16 +263,16 @@ final class BackupManager {
 		}
 	}
 
-	private static func settingGroup(for key: String) -> SettingGroup? {
-		for (prefix, groups) in _settingPrefixes where key.hasPrefix(prefix) {
+	private static func setting(for key: String) -> (group: SettingGroup, policy: SettingPolicy)? {
+		for (prefix, rules) in _settingPrefixes where key.hasPrefix(prefix) {
 			let suffix = String(key.dropFirst(prefix.count))
-			return groups.first { $0.value.contains(suffix) }?.key
+			return rules.first { $0.keys.contains(suffix) }.map { ($0.group, $0.policy) }
 		}
 		return nil
 	}
 
 	static func isBackupableSettingKey(_ key: String) -> Bool {
-		settingGroup(for: key) != nil
+		setting(for: key) != nil
 	}
 
 	func availableComponents() -> (components: BackupComponents, counts: [BackupComponents: Int]) {
@@ -276,40 +288,76 @@ final class BackupManager {
 	}
 
 	static func exportableSources() -> [BackupManifest.Source] {
-		(try? Storage.shared.withClassifiedSources { rows, denied in
-			SourceClassification(rows: rows, denied: denied).manifestSources
-		}) ?? []
+		(try? backupClassification().manifestSources) ?? []
+	}
+
+	private static func backupClassification() throws -> SourceClassification {
+		let verified = SourcesViewModel.shared.anonymousEndpoints
+		return try Storage.shared.withClassifiedSources { rows, denied in
+			var classification = SourceClassification(rows: rows, denied: denied)
+			classification.requireAnonymousProviders(verified)
+			return classification
+		}
 	}
 
 	private static var savedSettings: [String: Any] {
 		let domain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
-		return UserDefaults.standard.persistentDomain(forName: domain) ?? [:]
+		var settings = UserDefaults.standard.persistentDomain(forName: domain) ?? [:]
+		if settings["signing_options"] != nil {
+			settings["RyukSign.alwaysRemove"] = OptionsManager.shared.options.alwaysRemove
+		}
+		return settings
 	}
 
 	static func safeSettings(_ input: [String: Any], restoring: Bool = false) -> [String: Any] {
-		lazy var classification = try? Storage.shared.withClassifiedSources(SourceClassification.init)
+		lazy var classification = try? backupClassification()
+		func allowed(_ field: String) -> Bool {
+			classification?.restrictedIdentifier(field, exporting: !restoring) == false
+		}
 		var settings: [String: Any] = [:]
-		for (key, value) in input where isBackupableSettingKey(key) {
-			switch SourcePreferenceKey(rawValue: key) {
+		for (key, value) in input {
+			guard let rule = setting(for: key) else { continue }
+			switch rule.policy {
+			case .preference:
+				settings[key] = value
+			case .skippedUpdates:
+				guard classification != nil, let ids = value as? [String] else { continue }
+				settings[key] = ids.filter(allowed)
+			case .sourceFilters:
+				guard let classification, let data = value as? Data, let filters = try? JSONDecoder().decode([SourceFilter].self, from: data) else { continue }
+				let clean = filters.filter { filter in
+					filter.sources.allSatisfy { allowed($0) && (restoring || classification.ordinaryIdentifiers.contains($0)) }
+						&& filter.keywords.allSatisfy(allowed)
+				}
+				settings[key] = try? JSONEncoder().encode(clean)
+			case .hiddenApps:
+				guard let classification else { continue }
+				settings[key] = (value as? [String])?.filter { key in
+					let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
+					guard !parts.isEmpty, parts.allSatisfy(allowed) else { return false }
+					return parts.count == 1 || restoring || classification.ordinaryIdentifiers.contains(parts[0])
+				}
+			case .alwaysRemove:
+				settings[key] = (value as? [String])?.filter { !$0.isEmpty && $0.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\\0")) == nil }
 			case .updatePins:
 				guard let classification, let data = value as? Data, let pins = try? JSONDecoder().decode([String: AppOrigin].self, from: data) else { continue }
 				let clean = pins.filter { key, pin in
 					guard let source = pin.source, restoring || classification.ordinaryIdentifiers.contains(source) else { return false }
-					return ![key, source, pin.appID, pin.name, pin.version].compactMap { $0 }.contains { classification.restrictedIdentifier($0) }
+					return [key, source, pin.appID, pin.name, pin.version, pin.downloadURL?.absoluteString, pin.expectation?.bundleIdentifier]
+						.compactMap { $0 }.allSatisfy(allowed)
 				}
 				settings[key] = try? JSONEncoder().encode(clean)
-			case .favorites, .exclusions:
+			case .sourceIdentifiers:
 				guard let classification else { continue }
 				settings[key] = (value as? [String])?.filter { id in
-					restoring ? !classification.restrictedIdentifier(id) : classification.ordinaryIdentifiers.contains(id)
+					allowed(id) && (restoring || classification.ordinaryIdentifiers.contains(id))
 				}
 			case .gitHubRepositories:
 				guard let classification else { continue }
 				settings[key] = (value as? [String])?.filter { entry in
-					guard let repo = try? GitHubRepository(entry), !classification.restrictedGitHubRepoIDs.contains(repo.id) else { return false }
-					return ![entry, repo.id, repo.source].contains { classification.restrictedIdentifier($0) }
+					guard let repo = try? GitHubRepository(entry), restoring || classification.anonymousGitHubRepoIDs.contains(repo.id) else { return false }
+					return [entry, repo.id, repo.source].allSatisfy(allowed)
 				}
-			case nil: settings[key] = value
 			}
 		}
 		return settings
@@ -333,6 +381,9 @@ final class BackupManager {
 			let certs = Storage.shared.getAllCertificates()
 			for cert in certs {
 				guard let uuid = cert.uuid else { continue }
+				guard UUID(uuidString: uuid)?.uuidString.lowercased() == uuid.lowercased() else { throw Failure.unsafeFile }
+				let dst = staging.appendingPathComponent("certs").appendingPathComponent(uuid)
+				try Self.stageProfiles(from: _fm.certificates(uuid), to: dst)
 				certEntries.append(.init(
 					uuid: uuid,
 					nickname: cert.nickname,
@@ -451,6 +502,34 @@ final class BackupManager {
 		try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
 	}
 
+	private static func profiles(in directory: URL) throws -> [URL] {
+		let profiles = directory.appendingPathComponent("Profiles")
+		for parent in [directory.deletingLastPathComponent(), directory, profiles] {
+			do {
+				guard try type(at: parent) == .typeDirectory else { throw Failure.unsafeFile }
+			} catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+				return []
+			}
+		}
+		let files = try FileManager.default.contentsOfDirectory(at: profiles, includingPropertiesForKeys: nil)
+		for file in files {
+			let stem = file.deletingPathExtension().lastPathComponent
+			guard file.pathExtension == "mobileprovision", UUID(uuidString: stem)?.uuidString.lowercased() == stem.lowercased(),
+				  try type(at: file) == .typeRegular else { throw Failure.unsafeFile }
+		}
+		return files
+	}
+
+	private static func stageProfiles(from directory: URL, to destination: URL) throws {
+		let files = try profiles(in: directory)
+		guard !files.isEmpty else { return }
+		let folder = destination.appendingPathComponent("Profiles")
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		for file in files {
+			try FileManager.default.copyItem(at: file, to: folder.appendingPathComponent(file.lastPathComponent))
+		}
+	}
+
 	private nonisolated static func inspectedRoot(_ staged: StagedBackup, password: String, work: BackupWorkspace) async throws -> (URL, Data) {
 		try Task.checkCancellation()
 		let bytes = try Data(contentsOf: staged.url)
@@ -491,7 +570,7 @@ final class BackupManager {
 				let dict = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as? [String: Any]
 			else { throw Failure.unsafeFile }
 			settings = Self.safeSettings(dict, restoring: true)
-			for key in settings.keys.sorted() { append(.setting(key), key, group: Self.settingGroup(for: key)) }
+			for key in settings.keys.sorted() { append(.setting(key), key, group: Self.setting(for: key)?.group) }
 		}
 		var tweaks: [ManagedTweak] = [], folders: [TweakFolder] = []
 		let dir = root.appendingPathComponent("tweaks")
@@ -608,13 +687,29 @@ final class BackupManager {
 		if wanted.contains(.certificates) {
 			var added = 0
 			var skipped = 0
-			let existing = Set(Storage.shared.getAllCertificates().compactMap { $0.uuid?.lowercased() })
+			let existing = Storage.shared.getAllCertificates()
 			// Insert in reverse order so addCertificate's prepend preserves the backed-up manual order.
 			let selected = manifest.certificates.filter { keys.contains(.certificate(UUID(uuidString: $0.uuid)!)) }
 			for cert in selected.reversed() {
-				if existing.contains(cert.uuid.lowercased()) { skipped += 1; continue }
 				let certs = root.appendingPathComponent("certs")
 				let srcDir = certs.appendingPathComponent(cert.uuid)
+				if let installed = existing.first(where: { $0.uuid?.lowercased() == cert.uuid.lowercased() }), let uuid = installed.uuid {
+					let extras = try Self.profiles(in: srcDir)
+					var changed = false
+					if !extras.isEmpty {
+						let local = _fm.certificates(uuid)
+						_ = try Self.profiles(in: local)
+						guard let primary = Storage.shared.getFile(.provision, from: installed),
+							  primary.deletingLastPathComponent().path == local.path,
+							  try Self.type(at: primary) == .typeRegular else { throw Failure.unsafeFile }
+						for file in extras {
+							do { try Storage.shared.addProfile(file, to: installed); changed = true }
+							catch ProvisioningProfile.Failure.duplicate { continue }
+						}
+					}
+					if changed { added += 1 } else { skipped += 1 }
+					continue
+				}
 				guard manifest.version < 3, (try? Self.type(at: certs)) == .typeDirectory,
 					(try? Self.type(at: srcDir)) == .typeDirectory,
 					(try? Self.type(at: srcDir.appendingPathComponent("certificate.p12"))) == .typeRegular
@@ -634,7 +729,9 @@ final class BackupManager {
 						try _fm.copyItem(at: input, to: staged.appendingPathComponent(name))
 					}
 				}
+				try Self.stageProfiles(from: srcDir, to: staged)
 				try _fm.createDirectory(at: dstDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+				guard try Self.type(at: dstDir.deletingLastPathComponent()) == .typeDirectory else { throw Failure.unsafeFile }
 				try _fm.moveItem(at: staged, to: dstDir)
 				var saveError: Error?
 				Storage.shared.addCertificate(
@@ -682,10 +779,18 @@ final class BackupManager {
 		if wanted.contains(.settings) {
 			var added = 0
 			for (key, value) in Self.safeSettings(archive.settings, restoring: true) where keys.contains(.setting(key)) {
-				UserDefaults.standard.set(value, forKey: key)
+				if key == "RyukSign.alwaysRemove", let names = value as? [String] {
+					OptionsManager.shared.options.alwaysRemove = names
+					OptionsManager.shared.saveOptions()
+				} else {
+					UserDefaults.standard.set(value, forKey: key)
+				}
 				added += 1
 			}
 			AppUpdateChecker.shared.reloadPreferences()
+			if ["RyukSign.sourceFilters","RyukSign.hiddenApps","RyukSign.curatedCatalog"].contains(where: { keys.contains(.setting($0)) }) {
+				SourceCollections.shared.reloadFilters()
+			}
 			summary.record(.settings, added: added, skipped: 0)
 		}
 

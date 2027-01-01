@@ -15,8 +15,7 @@ class TweakHandler {
 
 	private let _app: URL
 	private var _options: Options
-	/// Legacy injection files + ellekit when needed.
-	private var _urls: [URL]
+	private var _ellekit: URL?
 	/// Placed this sign, so same-named tweaks get numbered instead of replaced
 	private var _placedNames: Set<String> = []
 	private var _failedNames: Set<String> = []
@@ -35,7 +34,6 @@ class TweakHandler {
 	) {
 		self._app = app
 		self._options = options
-		self._urls = options.injectionFiles
 	}
 
 	/// Enabled tweak specs for this sign.
@@ -43,21 +41,16 @@ class TweakHandler {
 		(_options.tweakInjections ?? []).filter { $0.enabled }
 	}
 
-	private var _hasAnyInjection: Bool {
-		!_options.injectionFiles.isEmpty || !_enabledSpecs.isEmpty
-	}
-
 	/// Bundled document picker fix
-	private var _filePickerFixURL: URL? {
+	private func _filePickerFixURL() throws -> URL? {
 		guard _options.fixFilePicker else { return nil }
 		guard let url = Bundle.main.url(forResource: "FilePickerFix", withExtension: "dylib") else {
-			SigningLog.shared.error(.localized("File picker fix is unavailable"))
-			return nil
+			throw SigningValidationError(.localized("File picker fix is unavailable"))
 		}
 		return url
 	}
 
-	// Unlike optional tweaks, the guard must load, including in newly placed
+	// The guard must load, including in newly placed
 	// extensions. Run last, after all placements and requested dylib removals.
 	func injectSandboxEscapeGuard() throws {
 		guard let guardURL = Bundle.main.url(forResource: "SandboxEscapeBlock", withExtension: "dylib") else {
@@ -65,6 +58,7 @@ class TweakHandler {
 		}
 		let root = _app.resolvingSymlinksInPath().standardizedFileURL
 		let directory = _options.injectFolder == .frameworks ? root.appendingPathComponent("Frameworks") : root
+		if directory != root { try SigningBundleFiles.validate(directory, in: root) }
 		let resolvedDirectory = directory.resolvingSymlinksInPath().standardizedFileURL
 		guard resolvedDirectory.path == root.path || resolvedDirectory.path.hasPrefix(root.path + "/") else {
 			throw SigningValidationError("Block Sandbox Escape: guard destination is outside the app.")
@@ -88,6 +82,7 @@ class TweakHandler {
 		try inject(into: root)
 		// A Watch companion and other embedded apps deploy separately from this dylib.
 		for extensionURL in _discoverAppExtensions() {
+			try SigningBundleFiles.validate(extensionURL, in: _app)
 			try inject(into: extensionURL)
 		}
 		SigningLog.shared.info(.localized("Injected the sandbox escape guard"), category: "inject")
@@ -95,6 +90,9 @@ class TweakHandler {
 
 	/// Jobs move their files, the originals have to stay
 	private func _stage(_ file: URL, in directory: URL) throws -> URL {
+		guard (try file.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true else {
+			throw SigningFileHandlerError.appNotFound
+		}
 		let folder = directory.appendingPathComponent(UUID().uuidString)
 		try _fileManager.createDirectoryIfNeeded(at: folder)
 		let staged = folder.appendingPathComponent(file.lastPathComponent)
@@ -104,12 +102,9 @@ class TweakHandler {
 
 	/// `Frameworks/` can be absent from apps, so the parent has to exist before the move.
 	private func _place(_ url: URL, at destination: URL) throws {
+		try SigningBundleFiles.validate(destination, in: _app)
 		try _fileManager.createDirectoryIfNeeded(at: destination.deletingLastPathComponent())
-		// The move silently drops a same-named file.
-		if _fileManager.fileExists(atPath: destination.path) {
-			SigningLog.shared.error(.localized("Kept the existing %@ — another tweak ships a file with that name", arguments: destination.lastPathComponent))
-		}
-		try _fileManager.moveFileIfNeeded(from: url, to: destination)
+		try _fileManager.moveItem(at: url, to: destination)
 	}
 
 	/// Suffixes `-2`, `-3`… so two tweaks can ship the same dylib name.
@@ -133,10 +128,11 @@ class TweakHandler {
 
 	private func _checkEllekit() async throws {
 		let frameworksPath = _app.appendingPathComponent("Frameworks").appendingPathComponent("CydiaSubstrate.framework")
+		try SigningBundleFiles.validate(frameworksPath, in: _app)
 
 		func addEllekit() async throws {
 			if let ellekitURL = Bundle.main.url(forResource: "ellekit", withExtension: "deb") {
-				self._urls.insert(ellekitURL, at: 0)
+				_ellekit = ellekitURL
 			} else {
 				Logger.misc.info("ellekit.deb not found in the app bundle")
 			}
@@ -159,7 +155,7 @@ class TweakHandler {
 				return
 			}
 		} else {
-			guard _hasAnyInjection else { return }
+			guard !_enabledSpecs.isEmpty else { return }
 			try await addEllekit()
 		}
 	}
@@ -167,10 +163,10 @@ class TweakHandler {
 	public func getInputFiles() async throws {
 		Logger.misc.info("Attempting to inject")
 
-		let filePickerFix = _filePickerFixURL
+		let filePickerFix = try _filePickerFixURL()
 
 		if !_options.experiment_replaceSubstrateWithEllekit {
-			guard _hasAnyInjection || filePickerFix != nil else { return }
+			guard !_enabledSpecs.isEmpty || filePickerFix != nil else { return }
 		}
 
 		try await _checkEllekit()
@@ -188,51 +184,44 @@ class TweakHandler {
 				folder: .frameworks,
 				replace: .bundled
 			)
-			_injectIntoTargets(
-				dylibNames: names,
-				targeting: _options.injectIntoExtensions ? .all : .mainOnly,
-				path: .executable_path,
-				folder: .frameworks
-			)
+			try _injectIntoExtensions(names, targeting: _options.injectIntoExtensions ? .all : .mainOnly, path: .executable_path, folder: .frameworks)
 			_logInjected(names, as: .localized("Injected %@", arguments: filePickerFix.lastPathComponent))
 		}
 
-		// Legacy job: injectionFiles + ellekit, extensions only when injectIntoExtensions.
-		if !_urls.isEmpty {
+		if let _ellekit {
 			let names = try await _runJob(
-				urls: try _urls.map { try _stage($0, in: baseTmpDir) },
+				urls: [try _stage(_ellekit, in: baseTmpDir)],
 				baseTmpDir: baseTmpDir,
 				path: _options.injectPath,
 				folder: _options.injectFolder,
 				replace: _tweakReplace
 			)
-			_injectIntoTargets(
-				dylibNames: names,
-				targeting: _options.injectIntoExtensions ? .all : .mainOnly,
-				path: _options.injectPath,
-				folder: _options.injectFolder
-			)
+			try _injectIntoExtensions(names, targeting: _options.injectIntoExtensions ? .all : .mainOnly, path: _options.injectPath, folder: _options.injectFolder)
 			for name in names {
 				_logInjected([name], as: .localized("Injected %@", arguments: name))
 			}
 		}
 
-		// Managed specs: each file carries its own config + targeting, processed
-		// independently so one bad file doesn't abort the sign.
 		for spec in _enabledSpecs {
 			for file in spec.files where file.enabled {
 				do {
-					try await _processSpecFile(file, spec: spec, baseTmpDir: baseTmpDir)
+					try await _processSpecFile(file, baseTmpDir: baseTmpDir)
 				} catch {
+					_failedNames.insert(file.fileName)
 					SigningLog.shared.error(.localized("Failed to inject %@", arguments: file.fileName), category: "inject")
 					SigningLog.shared.info(">>> \(error.localizedDescription)", category: "inject")
 				}
 			}
 		}
+
+		if !_failedNames.isEmpty {
+			let names = _failedNames.sorted().joined(separator: ", ")
+			throw SigningValidationError(.localized("Failed to inject %@", arguments: names))
+		}
 	}
 
 	/// Stages one tweak file, then places (.appex) or injects it.
-	private func _processSpecFile(_ file: TweakInjectionFile, spec: TweakInjectionSpec, baseTmpDir: URL) async throws {
+	private func _processSpecFile(_ file: TweakInjectionFile, baseTmpDir: URL) async throws {
 		let path = file.config.resolvedPath(global: _options.injectPath)
 		let folder = file.config.resolvedFolder(global: _options.injectFolder)
 
@@ -245,8 +234,19 @@ class TweakHandler {
 			return
 		}
 
-		let names = try await _runJob(urls: [stagedFile], baseTmpDir: baseTmpDir, path: path, folder: folder, replace: _tweakReplace)
-		_injectIntoTargets(dylibNames: names, targeting: file.config.targeting, path: path, folder: folder)
+		let names = try await _runJob(
+			urls: [stagedFile],
+			baseTmpDir: baseTmpDir,
+			path: path,
+			folder: folder,
+			replace: _tweakReplace,
+			intoMainApp: file.config.loadsInMainApp
+		)
+		if !file.config.loadsInMainApp, file.config.frameworks.isEmpty, file.config.targeting == .all, _discoverAppExtensions().isEmpty {
+			throw SigningValidationError(.localized("Failed to inject %@", arguments: file.fileName))
+		}
+		try _injectIntoExtensions(names, targeting: file.config.targeting, path: path, folder: folder)
+		try _injectIntoFrameworks(names, frameworks: file.config.frameworks, folder: folder)
 		_logInjected(names, as: .localized("Injected %@", arguments: file.fileName))
 	}
 
@@ -261,7 +261,7 @@ class TweakHandler {
 	/// accepts it and zsign signs it with the bundle (same path as an in-IPA appex).
 	private func _handleAppex(at url: URL) throws {
 		let pluginsDir = _app.appendingPathComponent("PlugIns")
-		try _fileManager.createDirectoryIfNeeded(at: pluginsDir)
+		try SigningBundleFiles.validate(pluginsDir, in: _app)
 
 		var destination = pluginsDir.appendingPathComponent(url.lastPathComponent)
 		// Avoid clobbering an extension the app already ships with that exact name.
@@ -269,21 +269,22 @@ class TweakHandler {
 			let base = url.deletingPathExtension().lastPathComponent
 			destination = pluginsDir.appendingPathComponent("\(base)-\(UUID().uuidString.prefix(6)).appex")
 		}
-		try _fileManager.moveFileIfNeeded(from: url, to: destination)
-		_rewriteAppexBundleId(at: destination)
+		try _place(url, at: destination)
+		try _rewriteAppexBundleId(at: destination)
 	}
 
 	/// Sets the appex `CFBundleIdentifier` to `<hostId>.<suffix>` (required parent/child);
 	/// host id is the app's final Info.plist id, already written by `SigningHandler`.
-	private func _rewriteAppexBundleId(at appex: URL) {
+	private func _rewriteAppexBundleId(at appex: URL) throws {
 		let infoURL = appex.appendingPathComponent("Info.plist")
+		try SigningBundleFiles.validate(infoURL, in: _app)
 		guard
 			let info = NSDictionary(contentsOf: infoURL)?.mutableCopy() as? NSMutableDictionary
-		else { return }
+		else { throw SigningFileHandlerError.infoPlistNotFound }
 
 		let hostId = _options.appIdentifier
 			?? (NSDictionary(contentsOf: _app.appendingPathComponent("Info.plist"))?["CFBundleIdentifier"] as? String)
-		guard let hostId, !hostId.isEmpty else { return }
+		guard let hostId, !hostId.isEmpty else { throw SigningFileHandlerError.infoPlistNotFound }
 
 		let rawSuffix = appex.deletingPathExtension().lastPathComponent
 		let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
@@ -293,56 +294,33 @@ class TweakHandler {
 		if suffix.isEmpty { suffix = "extension" }
 
 		info["CFBundleIdentifier"] = "\(hostId).\(suffix)"
-		info.write(to: infoURL, atomically: true)
+		try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0).write(to: infoURL, options: .atomic)
 		Logger.misc.info("Placed app extension \(appex.lastPathComponent) as \(hostId).\(suffix)")
 	}
 
 	// MARK: - Job pipeline
 
-	/// Injects each input (dylib/deb) into the MAIN binary; returns injected dylib names for targeting.
+	/// Places each input and injects it into the main binary, returns the dylib names for the other targets
 	private func _runJob(
 		urls: [URL],
 		baseTmpDir: URL,
 		path: Options.InjectPath,
 		folder: Options.InjectFolder,
-		replace: _Replace
+		replace: _Replace,
+		intoMainApp: Bool = true
 	) async throws -> [String] {
-		var collected: [String] = []
-		var directoriesToCheck: [URL] = []
-
+		var inputs: [URL] = []
 		for url in urls {
-			switch url.pathExtension.lowercased() {
-			case "dylib":
-				if let name = try await _handleDylib(at: url, path: path, folder: folder, replace: replace) {
-					collected.append(name)
-				}
-			case "deb":
-				directoriesToCheck.append(contentsOf: try await _handleDeb(at: url, baseTmpDir: baseTmpDir))
-			case "framework":
-				// Drop into Frameworks/, add load command; return load name for targeting.
-				let destinationURL = _app.appendingPathComponent("Frameworks").appendingPathComponent(url.lastPathComponent)
-				try _place(url, at: destinationURL)
-				try await _handleDylib(framework: destinationURL)
-				if let fexe = Bundle(url: destinationURL)?.executableURL?.lastPathComponent {
-					collected.append("\(destinationURL.lastPathComponent)/\(fexe)")
-				}
-			case "bundle":
-				// Resource bundle — copy into the app root, nothing to inject.
-				let destinationURL = _app.appendingPathComponent(url.lastPathComponent)
-				try _fileManager.moveFileIfNeeded(from: url, to: destinationURL)
-			default:
-				Logger.misc.warning("Unsupported file type: \(url.lastPathComponent), skipping.")
+			if url.pathExtension.lowercased() == "deb" {
+				let directories = try await _handleDeb(at: url, baseTmpDir: baseTmpDir)
+				let files = try await _collectFromDirectories(directories)
+				guard !files.isEmpty else { throw SigningValidationError(.localized("Failed to inject %@", arguments: url.lastPathComponent)) }
+				inputs += files
+			} else {
+				inputs.append(url)
 			}
 		}
-
-		if !directoriesToCheck.isEmpty {
-			let toInject = try await _collectFromDirectories(directoriesToCheck)
-			if !toInject.isEmpty {
-				collected.append(contentsOf: try await _handleExtractedContents(at: toInject, path: path, folder: folder, replace: replace))
-			}
-		}
-
-		return collected
+		return try await _handleExtractedContents(at: inputs, path: path, folder: folder, replace: replace, intoMainApp: intoMainApp)
 	}
 
 	// MARK: - Inject (main binary)
@@ -353,8 +331,9 @@ class TweakHandler {
 		at url: URL,
 		path: Options.InjectPath,
 		folder: Options.InjectFolder,
-		replace: _Replace
-	) async throws -> String? {
+		replace: _Replace,
+		intoMainApp: Bool
+	) async throws -> String {
 		var destinationURL = _app
 		var injectFolder = folder
 
@@ -371,17 +350,13 @@ class TweakHandler {
 		}
 
 		let name = url.lastPathComponent
-		if replace != .keep, !_placedNames.contains(name), InjectedDylibs(app: _app).remove(named: name, numbered: replace == .bundled) {
+		if replace != .keep, !_placedNames.contains(name), try InjectedDylibs(app: _app).remove(named: name, numbered: replace == .bundled) {
 			SigningLog.shared.info(.localized("Replaced the existing %@", arguments: name), category: "inject")
 		}
 		destinationURL = _uniqueDylibDestination(destinationURL.appendingPathComponent(name))
 		_placedNames.insert(destinationURL.lastPathComponent)
 
 		try _place(url, at: destinationURL)
-
-		guard let appexe = Bundle(url: _app)?.executableURL else {
-			return nil
-		}
 
 		// change paths because some tweaks hardlink, which is not ideal.
 		_ = Zsign.changeDylibPath(
@@ -390,8 +365,8 @@ class TweakHandler {
 			with: "@rpath/CydiaSubstrate.framework/CydiaSubstrate"
 		)
 		// inject if there's a valid app main executable
-		if !Zsign.injectDyLib(
-			appExecutable: appexe.path,
+		if intoMainApp, !Zsign.injectDyLib(
+			appExecutable: try SigningBundleFiles.executable(in: _app).path,
 			with: "\(path.rawValue)\(injectFolder.rawValue)\(destinationURL.lastPathComponent)"
 		) {
 			_failedNames.insert(destinationURL.lastPathComponent)
@@ -402,23 +377,20 @@ class TweakHandler {
 	}
 
 	// Inject imported framework dir (main binary only).
-	private func _handleDylib(framework: URL) async throws {
-		guard
-			let fexe = Bundle(url: framework)?.executableURL,
-			let appexe = Bundle(url: _app)?.executableURL
-		else {
-			return
-		}
+	private func _handleDylib(framework: URL, intoMainApp: Bool) async throws -> String {
+		let fexe = try SigningBundleFiles.executable(in: framework)
 
 		_ = Zsign.changeDylibPath(
 			appExecutable: fexe.path,
 			for: "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
 			with: "@rpath/CydiaSubstrate.framework/CydiaSubstrate"
 		)
-		_ = Zsign.injectDyLib(
-			appExecutable: appexe.path,
-			with: "@executable_path/Frameworks/\(framework.lastPathComponent)/\(fexe.lastPathComponent)"
-		)
+		let name = "\(framework.lastPathComponent)/\(fexe.lastPathComponent)"
+		if intoMainApp {
+			let executable = try SigningBundleFiles.executable(in: _app)
+			_report(Zsign.injectDyLib(appExecutable: executable.path, with: "@executable_path/Frameworks/\(name)"), name, in: _app)
+		}
+		return name
 	}
 
 	// Handle extracted deb contents (dylibs, frameworks, bundles). Returns injected dylib names.
@@ -426,24 +398,23 @@ class TweakHandler {
 		at urls: [URL],
 		path: Options.InjectPath,
 		folder: Options.InjectFolder,
-		replace: _Replace
+		replace: _Replace,
+		intoMainApp: Bool
 	) async throws -> [String] {
 		var collected: [String] = []
 		for url in urls {
 			switch url.pathExtension.lowercased() {
 			case "dylib":
-				if let name = try await _handleDylib(at: url, path: path, folder: folder, replace: replace) {
-					collected.append(name)
-				}
+				collected.append(try await _handleDylib(at: url, path: path, folder: folder, replace: replace, intoMainApp: intoMainApp))
 			case "framework":
 				let destinationURL = _app.appendingPathComponent("Frameworks").appendingPathComponent(url.lastPathComponent)
 				try _place(url, at: destinationURL)
-				try await _handleDylib(framework: destinationURL)
+				collected.append(try await _handleDylib(framework: destinationURL, intoMainApp: intoMainApp))
 			case "bundle":
 				let destinationURL = _app.appendingPathComponent(url.lastPathComponent)
-				try _fileManager.moveFileIfNeeded(from: url, to: destinationURL)
+				try _place(url, at: destinationURL)
 			default:
-				Logger.misc.warning("Unsupported file type: \(url.lastPathComponent), skipping.")
+				throw TweakHandlerError.unsupportedFileExtension(url.pathExtension)
 			}
 		}
 		return collected
@@ -503,13 +474,12 @@ class TweakHandler {
 		AppExtensionEnumerator.appexBundles(in: _app)
 	}
 
-	/// Injects the given dylib names into the targeted extensions.
-	private func _injectIntoTargets(
-		dylibNames: [String],
+	private func _injectIntoExtensions(
+		_ dylibNames: [String],
 		targeting: ExtensionTargeting,
 		path: Options.InjectPath,
 		folder: Options.InjectFolder
-	) {
+	) throws {
 		guard !dylibNames.isEmpty else { return }
 
 		let targets: [URL]
@@ -520,6 +490,7 @@ class TweakHandler {
 			targets = _discoverAppExtensions()
 		case .selected(let names):
 			targets = _discoverAppExtensions().filter { names.contains($0.lastPathComponent) }
+			_reportMissing(names, in: targets, for: dylibNames)
 		}
 
 		guard !targets.isEmpty else {
@@ -530,8 +501,10 @@ class TweakHandler {
 		Logger.misc.info("Injecting into \(targets.count) app extension(s)")
 
 		for extensionURL in targets {
+			try SigningBundleFiles.validate(extensionURL, in: _app)
+			let executable = try SigningBundleFiles.executable(in: extensionURL)
 			for dylibName in dylibNames {
-				_injectIntoExtension(extensionURL: extensionURL, dylibName: dylibName, path: path, folder: folder)
+				_injectIntoExtension(extensionURL: extensionURL, extensionExecutable: executable, dylibName: dylibName, path: path, folder: folder)
 			}
 		}
 	}
@@ -539,18 +512,11 @@ class TweakHandler {
 	// Injects a dylib into an extension's executable
 	private func _injectIntoExtension(
 		extensionURL: URL,
+		extensionExecutable: URL,
 		dylibName: String,
 		path: Options.InjectPath,
 		folder: Options.InjectFolder
 	) {
-		guard
-			let extensionBundle = Bundle(url: extensionURL),
-			let extensionExecutable = extensionBundle.executableURL
-		else {
-			Logger.misc.warning("Skipping \(extensionURL.lastPathComponent): couldn't read bundle")
-			return
-		}
-
 		// Framework load-names always resolve inside Frameworks/, regardless of inject folder.
 		let isFramework = dylibName.contains(".framework/")
 
@@ -573,11 +539,42 @@ class TweakHandler {
 			with: injectPath
 		)
 
-		if success {
-			Logger.misc.info("Injected \(dylibName) into extension: \(extensionURL.lastPathComponent)")
-		} else {
-			Logger.misc.warning("Failed to inject into extension: \(extensionURL.lastPathComponent)")
+		_report(success, dylibName, in: extensionURL)
+	}
+
+	private func _injectIntoFrameworks(_ dylibNames: [String], frameworks: [String], folder: Options.InjectFolder) throws {
+		guard !frameworks.isEmpty else { return }
+
+		let targets = AppExtensionEnumerator.frameworks(in: _app).filter { frameworks.contains($0.lastPathComponent) }
+		_reportMissing(frameworks, in: targets, for: dylibNames)
+
+		for framework in targets {
+			try SigningBundleFiles.validate(framework, in: _app)
+			let executable = try SigningBundleFiles.executable(in: framework)
+
+			for name in dylibNames where !name.hasPrefix(framework.lastPathComponent + "/") {
+				let isBeside = folder == .frameworks || name.contains(".framework/")
+				// Extensions can load the same framework, where @executable_path is a different folder
+				let path = (isBeside ? "@loader_path/../" : "@loader_path/../../") + name
+				_report(Zsign.injectDyLib(appExecutable: executable.path, with: path), name, in: framework)
+			}
 		}
+	}
+
+	/// Targets can be removed by other options in the same sign
+	private func _reportMissing(_ names: [String], in targets: [URL], for dylibNames: [String]) {
+		for name in Set(names).subtracting(targets.map(\.lastPathComponent)) {
+			for dylibName in dylibNames { _report(false, dylibName, in: _app.appendingPathComponent(name)) }
+		}
+	}
+
+	private func _report(_ success: Bool, _ dylibName: String, in target: URL) {
+		guard !success else {
+			Logger.misc.info("Injected \(dylibName) into \(target.lastPathComponent)")
+			return
+		}
+		_failedNames.insert(dylibName)
+		SigningLog.shared.error(.localized("Failed to inject %1$@ into %2$@", arguments: dylibName, target.lastPathComponent), category: "inject")
 	}
 }
 

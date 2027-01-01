@@ -61,6 +61,15 @@ struct MobileGestalt { func getStringForName(_ name: String) -> String? { nil } 
 struct UIDevice { static let current = UIDevice(); let systemVersion = "17.0" }
 struct Storage {
     enum FileRequest: String { case provision = "mobileprovision", certificate = "p12" }
+    func getUuidDirectory(for cert: CertificatePair) -> URL? {
+        cert.uuid.map { work.appendingPathComponent("Certificates").appendingPathComponent($0) }
+    }
+    func getFile(_ kind: FileRequest, from cert: CertificatePair) -> URL? {
+        getUuidDirectory(for: cert)?.appendingPathComponent(kind == .certificate ? "identity.p12" : "profile.mobileprovision")
+    }
+    func getProvisionFileDecoded(for cert: CertificatePair) -> Certificate? {
+        getFile(.provision, from: cert).flatMap { CertificateReader($0).decoded }
+    }
 }
 struct UIImage {}
 struct Signed {}
@@ -164,6 +173,23 @@ func check(_ condition: Bool, _ failure: String) {
         try PropertyListSerialization.data(fromPropertyList: ["UDID": "abCD"], format: .binary, options: 0).write(to: pairing)
         check(await Task.detached { AppCompatibility.deviceIsListed(in: profile) }.value == true, "case-insensitive UDID")
         check(CertificateReader(work.appendingPathComponent("display")).decoded?.Name == "Display", "attached CMS display profile not decoded")
+        let storage = Storage(), pair = CertificatePair(fixture: "multi")
+        let wrong = work.appendingPathComponent("wrong-leaf"), right = work.appendingPathComponent("right-leaf")
+        do {
+            try storage.addProfile(wrong, to: pair)
+            fatalError("shared secondary developer certificate authorized the wrong identity")
+        } catch ProvisioningProfile.Failure.otherCertificate {}
+        var unreadable = pair
+        unreadable.password = "incorrect"
+        do {
+            try storage.addProfile(right, to: unreadable)
+            fatalError("unreadable signing identity accepted")
+        } catch ProvisioningProfile.Failure.unreadable {}
+        try storage.addProfile(right, to: pair)
+        let folder = storage.getUuidDirectory(for: pair)!.appendingPathComponent("Profiles")
+        try FileManager.default.copyItem(at: wrong, to: folder.appendingPathComponent("stale.mobileprovision"))
+        check(storage.profiles(for: pair).map(\.id) == ["fixture", "right"], "wrong leaf selectable after restore")
+        check(storage.profiles(for: unreadable).map(\.id) == ["fixture"], "extras selectable with unreadable identity")
         for file in ["loose", "corrupt-profile", "detached"] {
             check(CertificateReader(work.appendingPathComponent(file)).decoded == nil, "display accepted \(file)")
         }
@@ -295,7 +321,13 @@ with tempfile.TemporaryDirectory(prefix='ryuksign-inspection-') as temporary:
                    TeamName='Example', TimeToLive=100, UUID='fixture', Version=1, **{'DER-Encoded-Profile': b'abc'})
     (work / 'loose').write_bytes(plistlib.dumps(display))
     (work / 'corrupt-profile').write_bytes(b'broken' + plistlib.dumps(display))
+    for name in ['valid', 'expired', 'future']:
+        openssl('x509', '-in', name + '.pem', '-outform', 'DER', '-out', name + '.der')
+    a, b, c = [(work / (name + '.der')).read_bytes() for name in ['valid', 'expired', 'future']]
     for name, fields in [('profile', base), ('display', display), ('detached', display), ('bad-plist', None),
+                         ('multi', dict(display, DeveloperCertificates=[a, b])),
+                         ('wrong-leaf', dict(display, UUID='wrong', DeveloperCertificates=[b, c])),
+                         ('right-leaf', dict(display, UUID='right', DeveloperCertificates=[a])),
                          ('no-expiry', {'TeamIdentifier': ['TEST']}), ('no-team', {'ExpirationDate': base['ExpirationDate']}),
                          ('blank-team', dict(base, TeamIdentifier=['   ', 'TEST'])), ('enterprise', dict(base, ProvisionsAllDevices=True)),
                          ('listed', dict(base, ProvisionedDevices=['ABCD'])), ('expired-profile', dict(base, ExpirationDate=datetime(2019, 1, 1)))]:
@@ -330,6 +362,7 @@ with tempfile.TemporaryDirectory(prefix='ryuksign-inspection-') as temporary:
     for label in ['valid', 'no-directory', 'file-not-directory', 'unreadable-directory']:
         cert_dir(label)
     cert_dir('no-key', key=None)
+    cert_dir('multi', profile='multi')
     cert_dir('no-profile', profile=None)
     cert_dir('corrupt-and-missing', key='corrupt.p12', profile=None)
     cert_dir('directory.p12', key='directory')
@@ -378,7 +411,7 @@ with tempfile.TemporaryDirectory(prefix='ryuksign-inspection-') as temporary:
     sources = ''
     for path in ['RyukSign/Extensions/FileManager+documents.swift', 'NimbleKit/Sources/NimbleExtensions/FileManager/FileManager+shortcuts.swift']:
         sources += (root / path).read_text() + '\n'
-    for name in ['AppInspector', 'AppCompatibility', 'CertificateReader/CertificateReader', 'CertificateReader/Models/CertificateModel', 'AnyCodable']:
+    for name in ['AppInspector', 'AppCompatibility', 'ProvisioningProfile', 'CertificateReader/CertificateReader', 'CertificateReader/Models/CertificateModel', 'AnyCodable']:
         sources += (utilities / f'{name}.swift').read_text().replace('import NimbleExtensions', '').replace('import UIKit', '') + '\n'
     plan = (utilities / 'InfoPlistPlan.swift').read_text()
     sources += plan.split('// MARK: - Merged view')[0] + plan.split('// MARK: - Extension: Overrides')[1]

@@ -45,6 +45,7 @@ struct RyukSignApp: App {
     
     init() {
         CrashReporter.install()
+        GitHubAppInfo.migrateIfNeeded()
         UserDefaults.standard.register(defaults: [
             "Feather.serverMethod": 0, // Fully Local signing
             "Feather.backgroundDownloadHeaderStartState": "collapsed",
@@ -269,7 +270,6 @@ struct RyukSignApp: App {
 		} else if let route = url.scheme == "ryuksign" ? url.host.flatMap(AppRoute.init(rawValue:)) : nil {
 			route.open()
 		} else if url.scheme == "ryuksign" {
-			/// ryuksign://premium?key=RYK-XXXX-XXXX-XXXX
 			guard
 				url.host == "premium",
 				let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "key" })?.value,
@@ -595,7 +595,8 @@ class AppDelegate: NSObject, UIApplicationDelegate, DownloadManager.ErrorDelegat
 	// iOS 17 and below.
 	private func _handleBackgroundDownload(task: BGProcessingTask) {
         task.expirationHandler = {
-            DownloadManager.shared.pauseAllDownloads(byUser: false)
+            // Also ends once the app is open again
+            if DownloadManager.shared.isAppInBackground { DownloadManager.shared.pauseAllDownloads(byUser: false) }
             task.setTaskCompleted(success: false)
         }
 

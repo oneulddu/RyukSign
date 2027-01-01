@@ -16,11 +16,15 @@ struct FRIconCellView: View {
 	var iconUrl: URL?
 	var size: CGFloat = 54
 	var isCircle: Bool = false
+	var titleLines: Int?
+	var libraryApp: AppInfoPresentable?
 	
 	// MARK: Body
 	var body: some View {
 		HStack(spacing: NBSpacing.row) {
-			if let iconURL = iconUrl {
+			if let libraryApp {
+				FRAppIconView(app: libraryApp, size: size)
+			} else if let iconURL = iconUrl {
 				LazyImage(url: iconURL) { state in
 					if let image = state.image {
 						image.appIconStyle(size: size, isCircle: isCircle)
@@ -35,7 +39,8 @@ struct FRIconCellView: View {
 			NBTitleWithSubtitleView(
 				title: title,
 				subtitle: subtitle,
-				linelimit: 0
+				linelimit: 0,
+				titleLines: titleLines
 			)
 		}
 	}

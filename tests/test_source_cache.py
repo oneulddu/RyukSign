@@ -9,6 +9,7 @@ import threading
 import sys
 
 from test_source_updates import declaration, production, repository, network_sources, SUPPORT
+from test_github_gitlab_auth import github_catalog
 
 
 STUBS = r'''
@@ -740,7 +741,7 @@ def test_source_cache(mutate=False, cached_settlement=False, epoch_mutation=Fals
         'Logger(subsystem: "com.ryuksign.network", category: "NBFetchService")', 'FetchLog.shared'
     ).replace(", privacy: .public", "")
     api = production("RyukSign/Utilities/RyukSignAPI.swift")
-    methods = api[api.index("static var deviceUUID:"):api.index("/// Lets the server trim")] + declaration(api,"static func applyAuthHeaders(")
+    methods = api[api.index("static var deviceUUID:"):api.index("@MainActor\n\tstatic func catalogURL(")] + declaration(api,"static func applyAuthHeaders(")
     if mutate:
         methods = methods.replace("PremiumAuthority.contains(url)", 'PremiumAuthority.contains(url) || (UserDefaults.standard.stringArray(forKey: premiumSourcesKey) ?? []).contains(url.host ?? "")')
     stubs = STUBS.replace("// PRODUCTION_ORIGIN_METHODS", "\n".join([methods, declaration(api,"struct URLsResponse:"), declaration(api,"struct ErrorResponse:")]))
@@ -748,7 +749,7 @@ def test_source_cache(mutate=False, cached_settlement=False, epoch_mutation=Fals
     fetch = fetch.replace("configuration.urlCache = nil","configuration.protocolClasses = [CatalogWire.self]\nconfiguration.urlCache = nil")
     fetch = fetch.replace("let configuration = URLSessionConfiguration.default","let configuration = URLSessionConfiguration.default\nconfiguration.protocolClasses = [CatalogWire.self]")
     backup = production("RyukSign/Backend/Observable/BackupManager.swift")
-    backup = production("RyukSign/Backend/Storage/SourceClassification.swift") + "\nenum BackupPolicy {\n"+backup[backup.index("private static let _settingPrefixes"):backup.index("func availableComponents(")]+"\n"+declaration(backup,"static func safeSettings(")+"\n"+declaration(backup,"static func exportableSources(")+"\n}"
+    backup = production("RyukSign/Backend/Storage/SourceClassification.swift") + "\n@MainActor enum BackupPolicy {\n"+backup[backup.index("private static let _settingPrefixes"):backup.index("func availableComponents(")]+"\n"+declaration(backup,"static func safeSettings(")+"\n"+declaration(backup,"static func exportableSources(")+"\n"+declaration(backup,"private static func backupClassification(")+"\n}"
     origin = declaration(production("RyukSign/Utilities/ImportVerification.swift"),"struct ImportExpectation:") + "\n" + declaration(production("RyukSign/Backend/Storage/AppOrigins.swift"),"struct AppOrigin:")
     activation = declaration(production("RyukSign/Utilities/FR.swift"), "static func fetchRepositories(")
     helpers = production("RyukSign/Extensions/FileManager+documents.swift")
@@ -777,7 +778,10 @@ def test_source_cache(mutate=False, cached_settlement=False, epoch_mutation=Fals
             return
     elif not cached_settlement and not mutate:
         identity_retry(vault)
-    program = "\n".join([SUPPORT, repository(), (Path(__file__).parent / 'premium_commit_point.swift').read_text(), vault, stubs, premium_manager, origin, backup, github, *network_sources(), "enum FR {\n@MainActor " + activation + "\n}",
+    checker = production("RyukSign/Backend/Observable/AppUpdateChecker.swift")
+    github += "\nenum AppUpdateChecker {\n" + "\n".join(declaration(checker,name) for name in
+              ("static func isNewerVersion(", "private static func _prerelease(", "private static func _components(")) + "\n}"
+    program = "\n".join([SUPPORT, repository(), (Path(__file__).parent / 'premium_commit_point.swift').read_text(), vault, stubs, premium_manager, origin, backup, github, github_catalog(), *network_sources(), "enum FR {\n@MainActor " + activation + "\n}",
                          allocated_size, cache, fetch, model, CHECKS])
     program = program.replace("UserDefaults.standard", "Fixture.defaults").replace(
         '"source-fixture-" + UUID().uuidString', '"source-fixture-" + root.deletingLastPathComponent().lastPathComponent + "-" + root.lastPathComponent')

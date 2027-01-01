@@ -30,6 +30,8 @@ final class SigningHandler: NSObject {
 	// throw an error
 	var appIcon: UIImage?
 	var appCertificate: CertificatePair?
+	@MainActor private lazy var _profiles = appCertificate.map(Storage.shared.profiles) ?? []
+	@MainActor private lazy var _profile = _profiles.closest(to: _options.appIdentifier ?? _app.identifier ?? "")
 	// Original bundle id, captured before PPQ protection / any modifications.
 	private var _originalBundleIdentifier: String?
 	private var _appDescription: String?
@@ -156,6 +158,8 @@ final class SigningHandler: NSObject {
 			try await _removeFiles(for: movedAppPath, from: _options.removeFiles)
 		}
 
+		try _clean(movedAppPath)
+
 		try await _removePresetFiles(for: movedAppPath)
 		try await _removeWatchIfNeeded(for: movedAppPath)
 
@@ -177,14 +181,9 @@ final class SigningHandler: NSObject {
 		}
 
 		let hasTweakSpecs = !(_options.tweakInjections ?? []).filter { $0.enabled }.isEmpty
-		if _options.experiment_replaceSubstrateWithEllekit {
+		if _options.experiment_replaceSubstrateWithEllekit || hasTweakSpecs || _options.fixFilePicker {
 			SigningLog.shared.info(.localized("Injecting tweaks"))
 			try await _inject(for: movedAppPath, with: _options)
-		} else {
-			if !_options.injectionFiles.isEmpty || hasTweakSpecs || _options.fixFilePicker {
-				SigningLog.shared.info(.localized("Injecting tweaks"))
-				try await _inject(for: movedAppPath, with: _options)
-			}
 		}
 		
 		if _options.escapeScan {
@@ -212,7 +211,13 @@ final class SigningHandler: NSObject {
 		}
 		_logStep("entitlements")
 
-		let handler = ZsignHandler(appUrl: movedAppPath, options: _options, cert: appCertificate)
+		let handler = ZsignHandler(
+			appUrl: movedAppPath,
+			options: _options,
+			cert: appCertificate,
+			profile: await _profile,
+			extensionProfiles: try await _extensionProfiles(in: movedAppPath)
+		)
 		try await handler.disinject()
 		if _options.blockSandboxEscape {
 			try TweakHandler(app: movedAppPath, options: _options).injectSandboxEscapeGuard()
@@ -312,11 +317,50 @@ final class SigningHandler: NSObject {
 }
 
 extension SigningHandler {
+	private func _clean(_ app: URL) throws {
+		for name in try AppComponents(app: app).remove(matching: _options.alwaysRemove) {
+			SigningLog.shared.info(.localized("Removed %@", arguments: name))
+		}
+
+		guard AppCleaner.isEnabled, let rules = CleanupRules.shared else { return }
+		let result = try AppCleaner(app: app, rules: rules).clean()
+		for name in result.removed { SigningLog.shared.info(.localized("Removed %@", arguments: name)) }
+		for name in result.changed { SigningLog.shared.info(.localized("Changed %@", arguments: name)) }
+	}
+
+	@MainActor
+	private func _extensionProfiles(in app: URL) throws -> [String: (provision: String, entitlements: String)] {
+		guard let mainProfile = _profile else { return [:] }
+
+		var profiles: [String: (provision: String, entitlements: String)] = [:]
+		for bundle in AppExtensionEnumerator.appexBundles(in: app) {
+			try SigningBundleFiles.validate(bundle.appendingPathComponent("Info.plist"), in: app)
+			guard
+				let bundleID = NSDictionary(contentsOf: bundle.appendingPathComponent("Info.plist"))?["CFBundleIdentifier"] as? String,
+				let profile = _profiles.closest(to: bundleID), profile.id != mainProfile.id
+			else { continue }
+
+			var entitlements = profile.entitlements(for: bundleID)
+			if _options.removeAppGroups {
+				entitlements.removeValue(forKey: "com.apple.security.application-groups")
+			}
+			if _options.keychainIsolation || _options.mergeEntitlements, let groups = _baseEntitlements()?["keychain-access-groups"] {
+				entitlements["keychain-access-groups"] = groups
+			}
+
+			let file = _uniqueWorkDir.appendingPathComponent(UUID().uuidString + ".entitlements")
+			try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0).write(to: file)
+
+			let path = "\(bundle.deletingLastPathComponent().lastPathComponent)/\(bundle.lastPathComponent)"
+			profiles[path] = (profile.url.path, file.path)
+			SigningLog.shared.info(.localized("Signing %1$@ with the profile for %2$@", arguments: bundle.lastPathComponent, profile.appID))
+		}
+		return profiles
+	}
+
 	@MainActor
 	private func _mergeEntitlements(for app: URL) async throws {
-		guard let executable = Bundle(url: app)?.executableURL else {
-			throw SigningFileHandlerError.appNotFound
-		}
+		let executable = try SigningBundleFiles.executable(in: app)
 		guard
 			let binaryEntitlements = MachOEntitlements.read(forExecutableAt: executable),
 			let base = _baseEntitlements(),
@@ -425,18 +469,13 @@ extension SigningHandler {
 		_options.appEntitlementsFile = entitlementsURL
 	}
 
+	@MainActor
 	private func _baseEntitlements(requireSelectedFile: Bool = false) -> NSMutableDictionary? {
 		if let file = _options.appEntitlementsFile {
 			let dict = NSMutableDictionary(contentsOf: file)
 			if dict != nil || requireSelectedFile { return dict }
 		}
-		guard
-			let cert = appCertificate,
-			let entitlements = Storage.shared.getProvisionFileDecoded(for: cert)?.Entitlements
-		else {
-			return nil
-		}
-		return NSMutableDictionary(dictionary: entitlements.mapValues { $0.value })
+		return _profile.map { NSMutableDictionary(dictionary: $0.entitlements) }
 	}
 
 	private func _teamIdentifier(from entitlements: NSDictionary) -> String? {
@@ -660,6 +699,7 @@ extension SigningHandler {
 		}
 		
 		for url in filesToRemove {
+			try SigningBundleFiles.validate(url, in: app)
 			try _fileManager.removeFileIfNeeded(at: url)
 		}
 	}

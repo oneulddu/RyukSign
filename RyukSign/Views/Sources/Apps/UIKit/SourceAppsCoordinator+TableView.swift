@@ -29,7 +29,7 @@ extension SourceAppsTableRepresentableView.Coordinator {
         func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
             let cell = tableView.dequeueReusableCell(withIdentifier: "AppCell", for: indexPath)
 
-            cell.backgroundColor = .clear
+            cell.backgroundColor = .systemBackground
             cell.selectionStyle = .default
 
             guard let entry = getEntry(at: indexPath) else {
@@ -86,14 +86,17 @@ extension SourceAppsTableRepresentableView.Coordinator {
         func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
             let headerView = tableView.dequeueReusableHeaderFooterView(withIdentifier: "SectionHeader")
             let title = getSectionTitle(for: section)
-            
+
+            if let headerView, headerView.gestureRecognizers?.isEmpty ?? true {
+                headerView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(openDates)))
+                headerView.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(openDates)))
+            }
             headerView?.configurationUpdateHandler = { header, state in
                 header.backgroundConfiguration = PinnedHeader.background(isPinned: state.isPinned)
             }
-            headerView?.contentConfiguration = UIHostingConfiguration {
+            headerView?.contentConfiguration = UIHostingConfiguration { [opensDates = cache.hasDates] in
                 HStack {
-                    Text(verbatim: title)
-                        .font(.headline)
+                    SectionTitle(text: title, opensDates: opensDates)
                     Spacer()
                 }
             }
@@ -113,6 +116,7 @@ extension SourceAppsTableRepresentableView.Coordinator {
 
             let state = PinnedTitle.State(
                 text: pinned.map(getSectionTitle).flatMap { $0.isEmpty ? nil : $0 },
+                opensDates: cache.hasDates,
                 height: height,
                 push: max(0, height - next)
             )
@@ -136,7 +140,11 @@ extension SourceAppsTableRepresentableView.Coordinator {
         }
         
         func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
-            guard let entry = getEntry(at: indexPath) else { return nil }
+            // A stuck date covers the row below it
+            let isOnHeader = (tableView.indexPathsForVisibleRows ?? []).contains {
+                tableView.headerView(forSection: $0.section)?.frame.contains(point) == true
+            }
+            guard !isOnHeader, let entry = getEntry(at: indexPath) else { return nil }
 
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
                 self?.menu(for: entry)
@@ -168,9 +176,14 @@ extension SourceAppsTableRepresentableView.Coordinator {
                     }
                 ], at: 0)
             }
-            if let bundleID = app.id {
+            if let bundleID = app.bundleID {
                 top.append(UIAction(title: .localized("View on App Store"), image: UIImage(systemName: "bag")) { _ in
                     SourceAppActions.openAppStore(bundleID)
+                })
+            }
+            if let page = SourceAppActions.gitHubPage(of: app, in: entry.source) {
+                top.append(UIAction(title: .localized("Open in GitHub"), image: UIImage(systemName: "arrow.up.forward.app")) { _ in
+                    UIApplication.shared.open(page)
                 })
             }
             top.append(UIMenu(
@@ -195,26 +208,44 @@ extension SourceAppsTableRepresentableView.Coordinator {
             guard let bundleID = app.id else { return UIMenu(children: top) }
 
             var bottom: [UIMenuElement] = []
-            if collections.isHidden(app, in: entry.source) {
+            if let filter = collections.hidden.filter(hiding: app, in: entry.source) {
+                bottom.append(UIAction(title: .localized("Edit Filter"), image: UIImage(systemName: "eye")) { _ in
+                    SourceFilterEditorView.present(filter)
+                })
+            } else if collections.hidden.containsKey(of: app, in: entry.source) {
                 bottom.append(UIAction(title: .localized("Unhide"), image: UIImage(systemName: "eye")) { _ in
                     collections.unhide(app, in: entry.source)
                 })
             } else {
-                bottom.append(UIMenu(title: .localized("Hide App"), image: UIImage(systemName: "eye.slash"), children: [
-                    UIAction(title: .localized("In This Source"), image: UIImage(systemName: "eye.slash")) { _ in
+                var hide = [
+                    UIAction(title: .localized("In This Source"), image: UIImage(systemName: "square.3.layers.3d.top.filled")) { _ in
                         SourceAppActions.hide(app, in: entry.source)
                     },
-                    UIAction(title: .localized("In All Sources"), image: UIImage(systemName: "eye.slash.circle")) { _ in
+                    UIAction(title: .localized("In All Sources"), image: UIImage(systemName: "square.3.layers.3d")) { _ in
                         SourceAppActions.hide(app, in: nil)
                     }
-                ]))
+                ]
+                if let developer = SourceAppActions.developer(of: app) {
+                    hide.append(UIAction(title: .localized("All from %@", arguments: developer), image: UIImage(systemName: "person.crop.circle.badge.xmark")) { _ in
+                        SourceAppActions.hide(developer: developer, in: entry.source)
+                    })
+                }
+                hide.append(UIAction(title: .localized("New Filter"), image: UIImage(systemName: "text.magnifyingglass")) { _ in
+                    SourceAppActions.addFilter(for: app, in: entry.source)
+                })
+                bottom.append(UIMenu(title: .localized("Hide App"), image: UIImage(systemName: "eye.slash"), children: hide))
             }
-            if AppUpdateChecker.shared.libraryKeys.contains(bundleID) {
-                let isIgnored = SkippedUpdatesManager.shared.isIgnored(bundleID)
+            if let key = AppUpdateChecker.shared.key(for: app) {
+                bottom.append(UIAction(
+                    title: MenuAction.updateSource.title,
+                    subtitle: AppUpdateChecker.shared.pinnedSource(for: key)?.name,
+                    image: UIImage(systemName: MenuAction.updateSource.systemImage)
+                ) { _ in UpdateSourceView.present(for: key, openedFrom: sourceID) })
+                let isIgnored = SkippedUpdatesManager.shared.isIgnored(key)
                 bottom.append(UIAction(
                     title: isIgnored ? .localized("Resume Updates") : .localized("Ignore Updates"),
                     image: UIImage(systemName: isIgnored ? "bell" : "bell.slash")
-                ) { _ in SkippedUpdatesManager.shared.toggle(bundleID) })
+                ) { _ in SkippedUpdatesManager.shared.toggle(key) })
             }
             return UIMenu(children: top + [UIMenu(options: .displayInline, children: bottom)])
         }

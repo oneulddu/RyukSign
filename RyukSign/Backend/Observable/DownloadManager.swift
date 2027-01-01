@@ -7,6 +7,7 @@
 
 import Foundation
 import Combine
+import Network
 import UIKit
 import UserNotifications
 import BackgroundTasks
@@ -45,7 +46,11 @@ class DownloadManager: NSObject, ObservableObject {
 	}
 
 	var hasUnfinishedWork: Bool {
-		downloads.contains { $0.isActive || $0.isImporting || $0.isSigning || ($0.progress > 0 && $0.progress < 1.0) }
+		downloads.contains {
+			$0.isActive || $0.isImporting || $0.isSigning
+				|| ($0.progress > 0 && $0.progress < 1.0)
+				|| ($0.isPaused && !$0.isPausedByUser)
+		}
 	}
 
 	var _backgroundSession: URLSession!
@@ -57,6 +62,7 @@ class DownloadManager: NSObject, ObservableObject {
 
 	var backgroundTaskManager: BackgroundTaskManager?
 	private var importObservers: [ObjectIdentifier: AnyCancellable] = [:]
+	private let _network = NWPathMonitor()
 	var progressUpdateTimer: Timer?
 
 	// `Any?` so the property carries no availability requirement (ActivityKit is 16.1+, app deploys to 16.0).
@@ -132,6 +138,10 @@ class DownloadManager: NSObject, ObservableObject {
 			.sink { [weak self] _ in self?.saveUnfinished() }
 
 		UNUserNotificationCenter.current().delegate = self
+		_network.pathUpdateHandler = { [weak self] path in
+			if path.status == .satisfied { self?.resumeAllDownloads(byUser: false) }
+		}
+		_network.start(queue: .main)
 
 		NotificationCenter.default.addObserver(
 			self,
@@ -171,6 +181,7 @@ class DownloadManager: NSObject, ObservableObject {
 	}
 
 	deinit {
+		_network.cancel()
 		NotificationCenter.default.removeObserver(self)
 	}
 	
@@ -550,7 +561,7 @@ class DownloadManager: NSObject, ObservableObject {
 	private func startDownload(_ download: Download, privateSource: Bool = false, browserURL: URL? = nil,
 							   acquisition: PublicAcquisition? = nil, matches: (Download) -> Bool) -> Download {
 		requestNotificationPermissions()
-        if let existingDownload = downloads.first(where: { $0.url == download.url && matches($0) }) {
+		if let existingDownload = downloads.first(where: { !$0.isCancelled && $0.url == download.url && matches($0) }) {
 			if existingDownload.acquisition != acquisition { existingDownload.acquisition = nil }
 			if privateSource {
 				forbidResume(for: existingDownload)
@@ -612,6 +623,9 @@ class DownloadManager: NSObject, ObservableObject {
 		download.resetProgressThrottle()
 		let resumed = download.resumedRequests
 		let lookup = download.resumedReleaseLookup
+		if RepositoryProvider.provider(for: download.url) != nil || download.url.host?.lowercased() == "github.com" {
+			download.repositoryGeneration = download.repositoryGeneration ?? RepositoryProvider.generation
+		}
 		download.preparation = Task { @MainActor in
 			func remember(_ probe: RepositoryRequests?, lookup: RepositoryRequests?) throws {
 				try download.lifecycle.withLock {
@@ -631,8 +645,11 @@ class DownloadManager: NSObject, ObservableObject {
 						if !Task.isCancelled { self.forbidResume(for: download) }
 					}, willReleaseLookup: { try remember(nil, lookup: $0) }, willProbe: { try remember($0, lookup: nil) })
 				}
-				download.lifecycle.withLock {
+				try download.lifecycle.withLock {
 					guard !Task.isCancelled, !download.isCancelled, download.isActive, !download.isPaused else { return }
+					if let generation = download.repositoryGeneration, generation != RepositoryProvider.generation {
+						throw URLError(.userCancelledAuthentication)
+					}
 					if transport.freshOnResume { forbidResume(for: download) }
 					download.nextRequests = transport.nextRequests
 					let data = download.freshOnResume ? nil : resumeStore.load(download.resumeID)
@@ -642,6 +659,7 @@ class DownloadManager: NSObject, ObservableObject {
 					let session = transport.session(inBackground: isAppInBackground, foreground: _foregroundSession, background: _backgroundSession)
 					// Resume archives are opaque to nsurlsessiond. Only replay them in process.
 					var request = transport.request
+					if let agent = UserAgentSettings.value(forSource: download.origin?.source) { request.setValue(agent, forHTTPHeaderField: "User-Agent") }
 					download.premiumAttempt = transport.premiumAttempt
 					if let url = request.url, download.premiumAttempt?.retains(url, url) != true {
 						request.setValue(nil, forHTTPHeaderField: "ryukSignUUID")
@@ -658,9 +676,7 @@ class DownloadManager: NSObject, ObservableObject {
 					guard !Task.isCancelled, !download.isCancelled, !download.isPaused else { return }
 					let cause = (error as? RepositoryRequests.Failure)?.cause ?? error
 					if pauseForNetworkError(cause, download: download) { return }
-					record(download, outcome: .failed, error: cause)
-					showUIErrorMessage(for: download, error: RepositoryRequests.Failure(cause: cause, rejections: []) as NSError)
-					cancelDownload(download)
+					handleFailure(cause, for: download)
 				}
 			}
 		}
@@ -668,9 +684,7 @@ class DownloadManager: NSObject, ObservableObject {
 
 	@MainActor func startGitHubDownload(_ asset: GitHubDownload) {
 		guard GitHubSources.shared.contains(asset) else { return }
-		let expectation = asset.asset.digest.flatMap { digest in
-			digest.lowercased().hasPrefix("sha256:") ? ImportExpectation(sha256: String(digest.dropFirst(7))) : nil
-		}
+		let expectation = GitHubBuild.sha256(from: asset.asset.digest).map { ImportExpectation(sha256: $0) }
 		let download = Download(id: "FeatherManualDownload_" + asset.id, url: asset.url, appName: asset.asset.name, expectation: expectation)
 		download.origin = asset.origin
 		_ = startDownload(download, browserURL: asset.asset.browser_download_url) { $0.id == download.id && $0.expectation == expectation }
@@ -718,11 +732,13 @@ class DownloadManager: NSObject, ObservableObject {
 		return download
 	}
 	
-	func resumeDownload(_ download: Download) {
+	func resumeDownload(_ download: Download, isRetry: Bool = false) {
 		download.lifecycle.lock()
 		defer { download.lifecycle.unlock() }
 		guard !download.isCancelled else { return }
 		download.isPausedByUser = false
+		download.note = nil
+		if !isRetry { download.retries = 0 }
 		guard downloads.contains(where: { $0 === download }) else {
 			// A pending start owns a suspended task; registration will resume it.
 			if download.isPaused {
@@ -754,9 +770,16 @@ class DownloadManager: NSObject, ObservableObject {
 	func pauseDownload(_ download: Download, byUser: Bool = true) {
 		download.lifecycle.lock()
 		defer { download.lifecycle.unlock() }
+		if byUser, download.isPaused {
+			download.preparation?.cancel()
+			download.note = nil
+			download.isPausedByUser = true
+			return
+		}
 		guard download.isActive else { return }
 		download.flushProgress()
 		guard download.canPause else { return }
+		download.note = nil
 		download.isPausedByUser = byUser
 		download.preparation?.cancel()
 		if downloads.contains(where: { $0 === download }), let task = download.task {
@@ -830,8 +853,11 @@ class DownloadManager: NSObject, ObservableObject {
 	}
 	
 	func resumeAllDownloads(byUser: Bool = true) {
-		for download in downloads where download.isPaused && (byUser || !download.isPausedByUser) {
-			resumeDownload(download)
+		for download in downloads {
+			download.lifecycle.withLock {
+				guard download.isPaused, byUser || (!download.isPausedByUser && download.note == nil) else { return }
+				resumeDownload(download)
+			}
 		}
 
 		if isAppInBackground && hasUnfinishedWork {
@@ -967,6 +993,9 @@ class DownloadManager: NSObject, ObservableObject {
 		download.removeStagedFiles()
 		download.isActive = false
 		endImport(for: download)
+		if let app {
+			MainActor.assumeIsolated { GitHubAppInfo.learn(from: app, download: download) }
+		}
 
 		// Drop from activity tracking only once archiving completes (not on download finish).
 		if succeeded {
@@ -1021,7 +1050,13 @@ extension DownloadManager {
 			let matchesVersion = artifact == nil || app.version == nil || app.version == artifact?.version
 			sha256 = app.downloadURL == url && matchesVersion ? app.sha256 : nil
 		}
-		let expectation = ImportExpectation(bundleIdentifier: app.id, shortVersion: artifact?.version ?? app.version,
+		let github = SourcesViewModel.shared.sources.keys.contains { row in
+			guard row.identifier == app.sourceIdentifier, let endpoint = row.sourceURL,
+				  let source = GitHubSource(endpoint), source.id == app.sourceIdentifier else { return false }
+			return app.id == source.id || app.id?.hasPrefix(source.id + "/") == true
+		}
+		let expectation = github ? (artifact?.sha256 ?? sha256).map { ImportExpectation(sha256: $0) } :
+			ImportExpectation(bundleIdentifier: app.id, shortVersion: artifact?.version ?? app.version,
 											buildVersion: artifact?.build, minimumOSVersion: artifact?.minOSVersion?.description,
 											sha256: sha256)
 		guard source == nil || source == app.sourceIdentifier else { return nil }

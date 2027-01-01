@@ -19,7 +19,11 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		download.lifecycle.lock()
 		defer { download.lifecycle.unlock() }
 		guard download.task === task, !download.isCancelled, !download.isPaused else { completionHandler(nil); return }
-		if let next = DownloadTransport.redirected(from: response.url, to: request, attempt: download.premiumAttempt) {
+		var proposed = request
+		if task.currentRequest?.url == response.url, let authorization = task.currentRequest?.value(forHTTPHeaderField: "Authorization") {
+			proposed.setValue(authorization, forHTTPHeaderField: "Authorization")
+		}
+		if let next = DownloadTransport.redirected(from: response.url, to: proposed, attempt: download.premiumAttempt) {
 			download.recordAssetHop(from: response.url, request: next, final: false)
 			if next.value(forHTTPHeaderField: "ryukSignUUID") == nil { download.premiumAttempt = nil }
 			forbidResume(for: download)
@@ -48,8 +52,11 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		defer { download.lifecycle.unlock() }
 		guard download.task === downloadTask, !download.isPaused, !download.isCancelled else { return }
 		download.flushProgress()
+		if let generation = download.repositoryGeneration, generation != RepositoryProvider.generation {
+			return cancelDownload(download)
+		}
 		if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-			if NBHTTPFailure(http).permitsAnonymousAttempt, let next = download.nextRequests {
+			if NBHTTPFailure(http).deniesAccess, let next = download.nextRequests {
 				download.task = nil
 				download.nextRequests = nil
 				download.resumedRequests = next
@@ -61,10 +68,9 @@ extension DownloadManager: URLSessionDownloadDelegate {
 				startTransfer(download)
 				return
 			}
-			record(download, outcome: .failed, error: RepositoryError.http(http.statusCode))
-			showUIErrorMessage(for: download, error: RepositoryError.http(http.statusCode) as NSError)
-			cancelDownload(download)
-			return
+		}
+		if let failure = DownloadFailure(downloadTask.response, file: location, for: download.url) {
+			return handleFailure(failure, for: download)
 		}
 		
 		if isAppInBackground {
@@ -75,9 +81,10 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		}
 		
 		do {
+			let nightly = download.origin?.appID.map { GitHubSource.isNightly($0) } == true
 			let destinationURL = try download.stageFile(
 				at: location,
-				suggestedFilename: downloadTask.response?.suggestedFilename
+				suggestedFilename: nightly ? "artifact.zip" : downloadTask.response?.suggestedFilename
 			)
 			let final = (downloadTask.response as? HTTPURLResponse)?.url
 			download.recordAssetHop(from: final, request: downloadTask.currentRequest, final: true)
@@ -102,13 +109,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		} catch is CancellationError {
 			return
 		} catch {
-			record(download, outcome: .failed, error: error)
-			closeResumeData(for: download)
-			if isAppInBackground {
-				sendCompletionNotification(for: download, status: .localized("Download failed"), alert: .problem)
-			}
-			
-			cancelDownload(download)
+			handleFailure(error, for: download)
 		}
 	}
 	
@@ -173,7 +174,6 @@ extension DownloadManager: URLSessionDownloadDelegate {
 			return
 		}
 
-		// Recoverable network errors — pause for retry instead of failing.
 		guard !download.isPaused else { return }
 		if pauseForNetworkError(error, download: download) {
 			if let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
@@ -195,86 +195,61 @@ extension DownloadManager: URLSessionDownloadDelegate {
 			return
 		}
 
-		// Non-resumable server/connection failures — cancel the download.
-		record(download, outcome: .failed, error: error)
-		download.task = nil
-		closeResumeData(for: download)
-		if nsError.code == NSURLErrorCannotFindHost ||
-		   nsError.code == NSURLErrorCannotConnectToHost ||
-		   nsError.code == NSURLErrorBadURL ||
-		   nsError.code == NSURLErrorUnsupportedURL ||
-		   nsError.code == NSURLErrorResourceUnavailable ||
-		   nsError.code == NSURLErrorFileDoesNotExist ||
-		   nsError.code == NSURLErrorNoPermissionsToReadFile {
-			if isAppInBackground {
-				sendCompletionNotification(for: download, status: .localized("Download failed - cannot connect to server"), alert: .problem)
-			} else {
-				showUIErrorMessage(for: download, error: nsError)
-			}
+		handleFailure(error, for: download)
+	}
 
-			download.isActive = false
-
-			DispatchQueue.main.async {
-				self.allActivityDownloads.removeValue(forKey: download.id)
-				self.finishedDownloadingIDs.remove(download.id)
-
-				if let index = self.downloads.firstIndex(where: { $0 === download }) {
-					self.downloads.remove(at: index)
-				}
-
-				let remainingActiveDownloads = self.downloads.filter {
-					($0.progress > 0 && $0.progress < 1.0 && !$0.isPaused) ||
-					($0.unpackageProgress > 0 && $0.unpackageProgress < 1.0)
-				}
-
-				if !remainingActiveDownloads.isEmpty && self.downloadActivity != nil {
-					self.forceNextProgressUpdate()
-					self.updateLiveActivity(activeDownloads: remainingActiveDownloads)
-				} else {
-					self.dismissLiveActivityImmediately()
-				}
-			}
-
-			return
+	func handleFailure(_ error: Error, for download: Download) {
+		let failure = error as? DownloadFailure ?? (error as? NBHTTPFailure).map { DownloadFailure($0, for: download.url) }
+			?? DownloadFailure(error as NSError, for: download.url)
+		if let failure, let delay = failure.delay(after: download.retries) {
+			forbidResume(for: download)
+			download.bytesDownloaded = 0
+			download.totalBytes = 0
+			download.progress = 0
+			return retry(download, in: delay, note: failure.note)
 		}
-
-		// Any other non-recoverable error — drop the download.
+		let issue: Error = failure ?? RepositoryRequests.Failure(cause: error, rejections: [])
+		record(download, outcome: .failed, error: issue)
 		if isAppInBackground {
-			sendCompletionNotification(for: download, status: .localized("Download failed"), alert: .problem)
+			sendCompletionNotification(for: download, status: failure?.localizedDescription ?? .localized("Download failed"), alert: .problem)
 		} else {
-			showUIErrorMessage(for: download, error: nsError)
+			showUIErrorMessage(for: download, error: issue as NSError)
 		}
+		cancelDownload(download)
+	}
 
-			download.isActive = false
-
-			DispatchQueue.main.async {
-				self.allActivityDownloads.removeValue(forKey: download.id)
-				self.finishedDownloadingIDs.remove(download.id)
-
-				if let index = self.downloads.firstIndex(where: { $0 === download }) {
-					self.downloads.remove(at: index)
-				}
-
-				let remainingActiveDownloads = self.downloads.filter {
-					($0.progress > 0 && $0.progress < 1.0 && !$0.isPaused) ||
-					($0.unpackageProgress > 0 && $0.unpackageProgress < 1.0)
-				}
-
-				if !remainingActiveDownloads.isEmpty && self.downloadActivity != nil {
-					self.forceNextProgressUpdate()
-					self.updateLiveActivity(activeDownloads: remainingActiveDownloads)
-				} else {
-					self.dismissLiveActivityImmediately()
-				}
+	private func retry(_ download: Download, in delay: TimeInterval, note: String) {
+		download.note = note
+		download.isPaused = true
+		download.isActive = false
+		download.retries += 1
+		download.preparation = Task { @MainActor [task = download.task] in
+			do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+			download.lifecycle.withLock {
+				guard !Task.isCancelled, !download.isCancelled, download.isPaused, !download.isPausedByUser,
+					  download.task === task, downloads.contains(where: { $0 === download }) else { return }
+				resumeDownload(download, isRetry: true)
 			}
+		}
 	}
 	
 	func pauseForNetworkError(_ error: Error, download: Download) -> Bool {
 		guard let network = error as? URLError,
-			  [.networkConnectionLost, .notConnectedToInternet, .timedOut, .dnsLookupFailed].contains(network.code) else { return false }
+			  [.networkConnectionLost, .notConnectedToInternet, .timedOut, .dnsLookupFailed].contains(network.code)
+			  || (download.bytesDownloaded > 0 && [.cannotFindHost, .cannotConnectToHost].contains(network.code)) else { return false }
+		if download.bytesDownloaded > download.bytesWhenLost {
+			download.retries = 0
+			download.bytesWhenLost = download.bytesDownloaded
+		}
+		if download.retries < 5 {
+			let delay = pow(2.0, Double(download.retries))
+			retry(download, in: delay, note: .localized("Connection lost, resuming…"))
+			return true
+		}
+		download.note = nil
 		download.isPaused = true
 		download.isActive = false
-		sendSystemNotification(title: "Download paused", body: "\(download.fileName) - will resume when you reopen the app",
+		sendSystemNotification(title: .localized("Download paused"), body: .localized("%@ will resume when you reopen the app", arguments: download.fileName),
 							   identifier: "pause_\(download.id)")
 		return true
 	}

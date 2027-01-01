@@ -41,6 +41,28 @@ def github_repository_parser():
     ])
 
 
+def update_dependencies():
+    source = production("RyukSign/Utilities/GitHub/GitHubSource.swift")
+    info = production("RyukSign/Utilities/GitHub/GitHubAppInfo.swift")
+    return "\n".join([
+        "import CommonCrypto",
+        "extension String {", declaration(production("RyukSign/Utilities/CertificateAutoImporter.swift"), "func sha256()"), "}",
+        declaration(source, "struct GitHubSource:"),
+        "enum GitHubAppInfo {", next(line for line in info.splitlines() if "static let _identifiersKey =" in line),
+        declaration(info, "private static func _key("), declaration(info, "static func identifier("), "}",
+        declaration(source, "extension ASRepository.App {"),
+        production("RyukSign/Backend/Observable/HiddenApps.swift", ("AltSourceKit",)),
+        production("RyukSign/Utilities/CleanupRules.swift", ("AltSourceKit",)).replace("RyukSignAPI.isPremium", "false"),
+        production("RyukSign/Backend/Observable/SourceCollections.swift", ("AltSourceKit",)),
+    ])
+
+
+def ranking(checker):
+    return "\n".join([declaration(checker, "nonisolated private static func _key("),
+                      declaration(checker, "nonisolated private static func _ids("),
+                      checker[checker.index("struct SourceSnapshot:"):]])
+
+
 SUPPORT = r'''
 import Foundation
 import Combine
@@ -98,6 +120,9 @@ final class Context: NSObject {
  }
 }
 final class Storage: ObservableObject {
+ var savedSources: [AltSource] = []
+ func getSources() -> [AltSource] { savedSources }
+ func getAllApps() -> [AppInfoPresentable] { context.signed as [Row] + context.imported as [Row] }
  func committedAuthorityRows() throws -> PremiumAuthority.Rows { .init(transactionID:nil,witnesses:[]) }
  static let shared = Storage()
  @Published var isReady = false
@@ -112,6 +137,8 @@ final class Storage: ObservableObject {
  }
 }
 final class AltSource: NSObject {
+ let iconURL: URL? = nil
+ let sourceURL: URL? = nil
  let identifier: String?
  let name: String?
  init(_ id: String?) { identifier = id; name = id }
@@ -264,13 +291,17 @@ CHECKS = r'''
   check(checker.update(for: storage.context.signed[0])?.id == "local.app", "library query resolves group")
   check(update.scoped(to: ["A"])?.best.sourceID == "A", "source-scoped updates")
   check(!checker.isAutomatic(update), "multiple sources require selection by default")
-  let pinned = await next { checker.pin(update.candidates.first { $0.sourceID == "A" }, for: update.id) }
+  let pinned = await next { checker.pin(source: "A", name: "App A", appID: "source.app", for: update.id) }
   check(pinned[0].best.sourceID == "A" && pinned[0].isPinned, "pin overrides newest source")
   check(checker.autoUpdate(pinned[0]) && DownloadManager.shared.lastURL?.lastPathComponent == "a.ipa", "automatic pinned download")
   let download = DownloadManager.shared.startDownload(for: selected)
   check(download?.origin == AppOrigin(source: "A", appID: "source.app", name: "App A", version: "2.0"), "download carries source origin")
   let noPinnedUpdate = await next { model.admit([a: try! repo("1.0", "App A", "https://example.invalid/a.ipa"), b: repoB]) }
   check(noPinnedUpdate.isEmpty, "up-to-date pinned source suppresses other sources")
+  storage.savedSources = [a,b]
+  let paused = await next { model.admit([b: repoB]) }
+  check(paused.isEmpty && checker.activePin(for: update.id)?.source == "A", "unloaded pin must pause updates")
+  storage.savedSources = [b]
   let fallback = await next { model.admit([b: repoB]) }
   check(fallback.count == 1 && !fallback[0].isPinned, "missing pinned source falls back")
   check(DownloadManager.shared.startDownload(for:selected) == nil, "retained detail cannot download after source eviction")
@@ -304,6 +335,20 @@ CHECKS = r'''
         "source without a trusted identifier leaves provenance absent")
   check(AppUpdateChecker.isNewerVersion("v1.3 (tweak 9.0)", than: "1.2"), "version numeric prefix")
   check(!AppUpdateChecker.isNewerVersion("1.2.0", than: "1.2"), "version zero padding")
+  check(AppUpdateChecker.installedVersion(source: "Latest", bundle: "3.8") == "3.8", "version-less source")
+  check(AppUpdateChecker.installedVersion(source: "8b6e503", bundle: "3.8") == "3.8" &&
+        !AppUpdateChecker.isNewerVersion("8b6e503", than: "3.8"), "commit ID compared as a release")
+  check(AppUpdateChecker.isNewerVersion("5.0b6", than: "5.0b5") &&
+        !AppUpdateChecker.isNewerVersion("5.0b6", than: "5.0"), "beta ordering")
+  let nightly = "github.com/example/test/actions"
+  let builds = try repo("2026.12.31", "Nightly", "https://example.invalid/nightly", id: nightly)
+  let row = Imported("nightly", "stable.id", "1")
+  let entry = AppUpdateChecker.LibraryEntry(row, origins: ["nightly": .init(source: "GH", appID: nightly, name: nil, version: "2026.12.30")])!
+  let feed = AppUpdateChecker.SourceSnapshot(id: "GH", name: "Nightlies", repository: builds)
+  let available = AppUpdateChecker._compute(.init(sources: [feed], library: [entry], ignored: [], pins: [:]))
+  check(available.updates.first?.id == nightly, "nightly dates must not compare with stable releases")
+  let skipped = AppUpdateChecker._compute(.init(sources: [feed], library: [entry], ignored: [nightly], pins: [:]))
+  check(skipped.updates.isEmpty, "nightly skip")
   let blank = try repo("1", " \n ", "https://example.invalid/blank", id: "bundle.fallback")
   check(blank.apps[0].currentName == "bundle.fallback", "blank names use bundle ID")
   let favorites = SourceCollections.shared
@@ -339,7 +384,7 @@ def test_source_updates():
     checker = production("RyukSign/Backend/Observable/AppUpdateChecker.swift", ("AltSourceKit", "CoreData"))
     origins = production("RyukSign/Backend/Storage/AppOrigins.swift").replace(
         "URL.applicationSupportDirectory", "Fixture.root")
-    favorites = production("RyukSign/Backend/Observable/SourceCollections.swift", ("AltSourceKit",))
+    favorites = update_dependencies()
     manager = production("RyukSign/Backend/Observable/DownloadManager.swift")
     source_download = manager[manager.index("// MARK: - Source Apps"):]
     model = production("RyukSign/Views/Sources/SourcesViewModel.swift")

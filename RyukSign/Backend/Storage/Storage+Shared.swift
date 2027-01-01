@@ -72,11 +72,15 @@ extension Storage {
 
 // MARK: - Helpers
 struct AnyApp: Identifiable {
+	let id: String
 	let base: AppInfoPresentable
-	var archive: Bool = false
-	
-	var id: String {
-		base.uuid ?? UUID().uuidString
+	let archive: Bool
+
+	init(base: AppInfoPresentable, archive: Bool = false) {
+		// Deletion clears the managed object's UUID while its cover is dismissing.
+		id = base.uuid ?? UUID().uuidString
+		self.base = base
+		self.archive = archive
 	}
 }
 

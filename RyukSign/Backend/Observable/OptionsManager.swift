@@ -78,12 +78,11 @@ struct Options: Codable, Equatable {
 	var identifiers: [String: String]
 	/// App name list which matches and replaces
 	var displayNames: [String: String]
-	/// Array of files (`.dylib`, `.deb` ) to extract and inject
-	var injectionFiles: [URL]
 	/// Mach-o load paths to remove (i.e. `@executable_path/demo1.dylib`)
 	var disInjectionFiles: [String]
 	/// App files to remove from (i.e. `Frameworks/CydiaSubstrate.framework`)
 	var removeFiles: [String]
+	var alwaysRemove: [String]
 	/// If app should have filesharing forcefully enabled
 	var fileSharing: Bool
 	/// If app should have iTunes filesharing forcefully enabled
@@ -119,7 +118,7 @@ struct Options: Codable, Equatable {
 	var removeAppGroups: Bool
 	/// Scan binaries for escape code before signing
 	var escapeScan: Bool
-	/// Resolved managed-tweak injections for this sign; per-sign working copy only. Optional so old saved options decode.
+	/// Resolved tweak injections for this sign; per-sign working copy only. Optional so old saved options decode.
 	var tweakInjections: [TweakInjectionSpec]? = nil
 	/// Raw Info.plist overrides for this sign, kept as an XML plist blob so any value type survives.
 	var infoPlistOverrides: Data? = nil
@@ -161,9 +160,9 @@ struct Options: Codable, Equatable {
 		dynamicProtection: false,
 		identifiers: [:],
 		displayNames: [:],
-		injectionFiles: [],
 		disInjectionFiles: [],
 		removeFiles: [],
+		alwaysRemove: [],
 		fileSharing: false,
 		itunesFileSharing: false,
 		proMotion: false,
@@ -279,6 +278,8 @@ struct Options: Codable, Equatable {
 // MARK: - Tolerant decoding
 // A field missing from older saved data defaults on its own instead of failing the whole decode.
 extension Options {
+	private enum LegacyKeys: String, CodingKey { case injectionFiles }
+
 	init(from decoder: Decoder) throws {
 		let c = try decoder.container(keyedBy: CodingKeys.self)
 		let d = Options.defaultOptions
@@ -297,9 +298,9 @@ extension Options {
 		dynamicProtection = try c.decodeIfPresent(Bool.self, forKey: .dynamicProtection) ?? d.dynamicProtection
 		identifiers = try c.decodeIfPresent([String: String].self, forKey: .identifiers) ?? d.identifiers
 		displayNames = try c.decodeIfPresent([String: String].self, forKey: .displayNames) ?? d.displayNames
-		injectionFiles = try c.decodeIfPresent([URL].self, forKey: .injectionFiles) ?? d.injectionFiles
 		disInjectionFiles = try c.decodeIfPresent([String].self, forKey: .disInjectionFiles) ?? d.disInjectionFiles
 		removeFiles = try c.decodeIfPresent([String].self, forKey: .removeFiles) ?? d.removeFiles
+		alwaysRemove = try c.decodeIfPresent([String].self, forKey: .alwaysRemove) ?? d.alwaysRemove
 		fileSharing = try c.decodeIfPresent(Bool.self, forKey: .fileSharing) ?? d.fileSharing
 		itunesFileSharing = try c.decodeIfPresent(Bool.self, forKey: .itunesFileSharing) ?? d.itunesFileSharing
 		proMotion = try c.decodeIfPresent(Bool.self, forKey: .proMotion) ?? d.proMotion
@@ -320,6 +321,15 @@ extension Options {
 		escapeScan = try c.decodeIfPresent(Bool.self, forKey: .escapeScan) ?? d.escapeScan
 		// try? so a stale per-sign blob drops instead of resetting the whole struct.
 		tweakInjections = try? c.decode([TweakInjectionSpec].self, forKey: .tweakInjections)
+		let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+		if let urls = try legacy.decodeIfPresent([URL].self, forKey: .injectionFiles), !urls.isEmpty {
+			var specs = tweakInjections ?? []
+			var seen = Set(specs.flatMap(\.files).map { $0.fileURL.standardizedFileURL })
+			for url in urls where seen.insert(url.standardizedFileURL).inserted {
+				specs.append(TweakInjectionSpec(pickedFile: url, injectIntoExtensions: injectIntoExtensions))
+			}
+			tweakInjections = specs
+		}
 		infoPlistOverrides = try? c.decode(Data.self, forKey: .infoPlistOverrides)
 		infoPlistRemovals = try? c.decode([String].self, forKey: .infoPlistRemovals)
 		experiment_supportLiquidGlass = try c.decodeIfPresent(Bool.self, forKey: .experiment_supportLiquidGlass) ?? d.experiment_supportLiquidGlass

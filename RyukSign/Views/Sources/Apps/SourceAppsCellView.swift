@@ -24,7 +24,8 @@ struct SourceAppsCellView: View {
 				FRIconCellView(
 					title: app.currentName,
 					subtitle: subtitle ?? Self.appDescription(app: app),
-					iconUrl: app.iconURL
+					iconUrl: app.iconURL,
+					libraryApp: GitHubAppInfo.sessionApp(for: app.id)
 				)
 				.overlay(alignment: .bottomLeading) {
 					if let iconURL = source.currentIconURL {
@@ -39,7 +40,7 @@ struct SourceAppsCellView: View {
 				}
 				DownloadButtonView(app: app, source: source)
 			}
-			.opacity(_collections.isHidden(app, in: source) ? 0.4 : 1)
+			.opacity(_collections.hidden.contains(app, in: source) ? 0.4 : 1)
 			
 			if _storeCellAppearance != 0,
 			   let desc = app.localizedDescription {

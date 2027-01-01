@@ -19,6 +19,7 @@ struct SourceGroupEditorView: View {
 
 	private let _group: SourceGroup?
 	@State private var _name: String
+	@State private var _query = ""
 	@State private var _selected: Set<String>
 
 	init(group: SourceGroup? = nil, selection: [AltSource] = []) {
@@ -44,11 +45,12 @@ struct SourceGroupEditorView: View {
 				}
 
 				NBSection(.localized("Sources"), secondary: "\(_chosen.count)") {
-					ForEach(_sources) { source in
+					ForEach(_sources.filter { ($0.name ?? "").matches(search: _query) }) { source in
 						_row(source)
 					}
 				}
 			}
+			.searchable(text: $_query, placement: .navigationBarDrawer(displayMode: .automatic))
 			.toolbar {
 				NBToolbarButton(role: .cancel)
 				NBToolbarButton(.localized("Save"), style: .text, placement: .confirmationAction, isDisabled: !_canSave) {
@@ -80,20 +82,14 @@ struct SourceSelectRow: View {
 	let toggle: () -> Void
 
 	var body: some View {
-		Button(action: toggle) {
-			HStack {
-				FRIconCellView(
-					title: source.name ?? .localized("Unknown"),
-					subtitle: source.sourceURL?.host ?? "",
-					iconUrl: source.iconURL,
-					size: 36
-				)
-				Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-					.font(.title3)
-					.foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-			}
+		SelectRow(isSelected: isSelected, toggle: toggle) {
+			FRIconCellView(
+				title: source.name ?? .localized("Unknown"),
+				subtitle: source.sourceURL?.host ?? "",
+				iconUrl: source.iconURL,
+				size: 36
+			)
 		}
-		.buttonStyle(.plain)
 		.disabled(source.identifier == nil)
 	}
 }

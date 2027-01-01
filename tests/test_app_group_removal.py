@@ -12,6 +12,12 @@ import sys
 root = Path(__file__).resolve().parents[1]
 options = (root / 'RyukSign/Backend/Observable/OptionsManager.swift').read_text()
 options = options[options.index('struct Options:'):]
+models = (root / 'RyukSign/Backend/Observable/TweakModels.swift').read_text()
+options += '\n' + models[models.index('enum TweakFileType:'):models.index('struct TweakFolder:')]
+options += '\n' + models[models.index('struct TweakInjectionFile:'):models.index('extension TweakFolder {')]
+options += '\n' + models[models.index('extension TweakInjectConfig {'):models.index('extension TweakComponent {')]
+preset = (root / 'RyukSign/Backend/Observable/SigningPresetManager.swift').read_text()
+options += '\n' + preset[preset.index('struct SigningPreset:'):preset.index('var icon: UIImage?')] + '}\n'
 handler = (root / 'RyukSign/Utilities/Handlers/SigningHandler.swift').read_text()
 start = handler.index('\t\tif _options.signingOption == .default, _options.removeAppGroups')
 gate = handler[start:handler.index('\n\t\tlet handler = ZsignHandler(', start)]
@@ -23,9 +29,8 @@ if '--mutation' in sys.argv:
 
 program = r'''
 import Foundation
-struct TweakInjectionSpec: Codable, Equatable {}
 extension String {
-    static func localized(_ value: String, arguments: String...) -> String { value }
+    static func localized(_ value: String, arguments: CVarArg...) -> String { value }
 }
 final class CertificatePair {}
 struct EntitlementValue { let value: Any }
@@ -53,6 +58,9 @@ final class Preparation {
     var _options = Options.defaultOptions
     var _app = App()
     var appCertificate: CertificatePair?
+    var _profile: (entitlements: [String: Any], name: String)? {
+        Storage.shared.profile.map { ($0.Entitlements.mapValues(\.value), "fixture") }
+    }
     let _uniqueWorkDir: URL
     init(_ work: URL) { _uniqueWorkDir = work }
     func prepare() async throws {
@@ -92,6 +100,27 @@ func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
 
         let legacy = try JSONDecoder().decode(Options.self, from: Data(#"{"fileSharing":true}"#.utf8))
         try require(!legacy.removeAppGroups && legacy.fileSharing, "Legacy options must retain values with removal off")
+        let saved = Data(#"""
+        [{"id":"03F49832-760D-42C3-9104-584DC6612F00","name":"Mixed","options":{
+            "injectIntoExtensions":true,
+            "tweakInjections":[{"displayName":"Managed","isManaged":true,"files":[{
+                "id":"82728E61-6A28-4352-B42A-D2A47BD9879E","fileURL":"file:///Managed.dylib",
+                "fileName":"Managed.dylib","fileType":"dylib","enabled":true,"config":{}
+            }]}],
+            "injectionFiles":["file:///Managed.dylib","file:///Picked.deb","file:///Picked.deb"]
+        }}]
+        """#.utf8)
+        let presets = try JSONDecoder().decode([SigningPreset].self, from: saved)
+        let specs = presets[0].options.tweakInjections ?? []
+        try require(specs.map(\.isManaged) == [true, false], "lost or duplicated a mixed preset tweak")
+        try require(specs.filter(\.enabled).flatMap(\.enabledFiles).map(\.fileName) == ["Managed.dylib", "Picked.deb"],
+                    "wrong migrated files")
+        try require(specs[1].files[0].config.targeting == .all && specs[0].files[0].config.targeting == .mainOnly,
+                    "legacy extension targeting lost or applied to managed tweak")
+        let encoded = try JSONEncoder().encode(presets)
+        let reloaded = try JSONDecoder().decode([SigningPreset].self, from: encoded)
+        try require(!String(decoding: encoded, as: UTF8.self).contains("\"injectionFiles\"") && reloaded == presets,
+                    "preset did not round trip in the new format")
         try require(!Options.defaultOptions.removeAppGroups, "Removal must be opt-in")
         var enabled = Options.defaultOptions
         enabled.removeAppGroups = true

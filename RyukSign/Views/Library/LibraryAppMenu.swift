@@ -11,7 +11,7 @@ struct LibraryAppMenu: View {
 	@ObservedObject private var skippedUpdates = SkippedUpdatesManager.shared
 	@ObservedObject private var _updateChecker = AppUpdateChecker.shared
 	@ObservedObject private var _offload = AppOffload.shared
-	@AppStorage(MenuAction.hiddenKey) private var _hiddenActions = ""
+	@AppStorage(MenuAction.changedKey) private var _changedActions = ""
 
 	var app: AppInfoPresentable
 	@Binding var selectedInfoAppPresenting: AnyApp?
@@ -58,67 +58,77 @@ struct LibraryAppMenu: View {
 			}
 		}
 
-		if let bundleId = app.originalIdentifier ?? app.identifier, _updateChecker.pins[bundleId] != nil {
-			Button(.localized("Reset Update Source"), systemImage: "pin.slash") {
-				_updateChecker.pin(nil, for: bundleId)
-			}
+		// A pin keeps the item around so it can always be removed
+		if let key = _updateChecker.key(for: app), _shows(.updateSource) || _updateChecker.pins[key] != nil {
+			UpdateSourceButton(key: key, app: app)
 		}
 
-		if _shows(.ignoreUpdates), let bundleId = app.originalIdentifier ?? app.identifier, !bundleId.isEmpty {
-			let isIgnored = skippedUpdates.isIgnored(bundleId)
+		if _shows(.ignoreUpdates), let key = _updateChecker.key(for: app) {
+			let isIgnored = skippedUpdates.isIgnored(key)
 			Button(
 				.localized(isIgnored ? "Resume Updates" : "Ignore Updates"),
 				systemImage: isIgnored ? "bell" : "bell.slash"
 			) {
-				SkippedUpdatesManager.shared.toggle(bundleId)
+				SkippedUpdatesManager.shared.toggle(key)
 			}
 		}
 	}
 	
 	@ViewBuilder
 	private var _appActions: some View {
-		if app.isSigned, let id = app.identifier {
-			Button(.localized("Open"), systemImage: "app.badge.checkmark") {
-				UIApplication.openApp(with: id)
-			}
-		}
 		if _offload.contains(app) {
+			_openButton
 			if _offload.canDownload(app) {
 				Button(.localized("Download Again"), systemImage: "arrow.down.circle") { _offload.download(app) }
 			}
 		} else {
-			_fileActions
+			ControlGroup { _primaryActions }
+			if _showsJIT { _signButton }
+			if app.isSigned, _shows(.exportApp) {
+				Button(.localized("Export"), systemImage: "square.and.arrow.up") {
+					InstallQueue.shared.enqueue(app, exporting: true)
+				}
+			}
 			if _shows(.offloadApp) {
 				Button(MenuAction.offloadApp.title, systemImage: MenuAction.offloadApp.systemImage) { Confirmation.offload(app) }
 			}
 		}
 	}
 
+	private var _showsJIT: Bool {
+		app.isSigned && app.identifier != nil && _shows(.openWithJIT)
+	}
+
+	/// Only three fit in a row
 	@ViewBuilder
-	private var _fileActions: some View {
-		if app.isSigned {
-			Button(.localized("Install"), systemImage: "square.and.arrow.down") {
-				InstallQueue.shared.enqueue(app)
-			}
-			Button(.localized("Re-sign"), systemImage: "signature") {
-				Presentation.afterDismiss { selectedSigningAppPresenting = AnyApp(base: app) }
-			}
-			if _shows(.exportApp) {
-				Button(.localized("Export"), systemImage: "square.and.arrow.up") {
-					InstallQueue.shared.enqueue(app, exporting: true)
-				}
-			}
-		} else {
-			Button(.localized("Install"), systemImage: "square.and.arrow.down") {
-				InstallQueue.shared.enqueue(app)
-			}
-			Button(.localized("Sign"), systemImage: "signature") {
-				Presentation.afterDismiss { selectedSigningAppPresenting = AnyApp(base: app) }
+	private var _primaryActions: some View {
+		_openButton
+		if _showsJIT, let id = app.identifier {
+			Button("JIT", systemImage: MenuAction.openWithJIT.systemImage) { JIT.open(app, id) }
+				.accessibilityLabel(MenuAction.openWithJIT.title)
+		}
+		Button(.localized("Install"), systemImage: "square.and.arrow.down") {
+			InstallQueue.shared.enqueue(app)
+		}
+		if !_showsJIT { _signButton }
+	}
+
+	@ViewBuilder
+	private var _openButton: some View {
+		if app.isSigned, let id = app.identifier {
+			Button(.localized("Open"), systemImage: "app.badge.checkmark") {
+				UIApplication.openApp(with: id)
 			}
 		}
 	}
 
+	private var _signButton: some View {
+		Button(.localized(app.isSigned ? "Re-sign" : "Sign"), systemImage: "signature") {
+			Presentation.afterDismiss { selectedSigningAppPresenting = AnyApp(base: app) }
+		}
+	}
+
 	private func _shows(_ action: MenuAction) -> Bool {
-		action.isShown(in: _hiddenActions)
+		action.isAvailable && action.isShown(in: _changedActions)
 	}
 }

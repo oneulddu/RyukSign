@@ -29,9 +29,7 @@ enum RyukSignAPI {
 	// MARK: - API
 
 	static let apiBaseURL = "https://ryuksign.com/api"
-	/// Key validation (POST, consumes key).
 	static let apiValidateEndpoint = "\(apiBaseURL)/validate"
-	/// URL preview (GET, doesn't consume key).
 	static let apiURLsEndpoint = "\(apiBaseURL)/urls"
 	static let apiHealthEndpoint = "\(apiBaseURL)/health"
 
@@ -51,7 +49,17 @@ enum RyukSignAPI {
 	}
 
 	struct ErrorResponse: Decodable {
+		private struct Problem: Decodable { let msg: String }
+
 		let detail: String
+
+		enum CodingKeys: CodingKey { case detail }
+
+		init(from decoder: Decoder) throws {
+			let container = try decoder.container(keyedBy: CodingKeys.self)
+			detail = try (try? container.decode(String.self, forKey: .detail))
+				?? container.decode([Problem].self, forKey: .detail).map(\.msg).joined(separator: "\n")
+		}
 	}
 
 	// MARK: - Repos
@@ -95,7 +103,6 @@ enum RyukSignAPI {
 		guard activeDeleted && urlsDeleted else { throw CocoaError(.fileWriteUnknown) }
 	}
 
-	/// Activation survived in the vault but this install has no premium sources.
 	static var hasStoredPremiumButNotLocal: Bool {
 		(isPremium || legacyRecoveryHint || !PremiumAuthority.roster.isEmpty) && !PremiumAuthority.hasOrigins
 	}
@@ -122,14 +129,15 @@ enum RyukSignAPI {
 		PremiumAuthority.contains(url)
 	}
 
+	static let authHeader = "ryukSignUUID"
+
 	static func authHeaders(for url: URL) -> [String: String] {
 		guard isPremiumSource(url) else { return [:] }
 		var headers = ["Cache-Control": "no-store"]
-		headers["ryukSignUUID"] = deviceUUID
+		headers[authHeader] = deviceUUID
 		return headers
 	}
 
-	/// Lets the server trim the payload instead of downloading the whole catalog first.
 	@MainActor
 	static func catalogURL(for url: URL) -> URL {
 		guard isPremiumSource(url) else { return url }
@@ -147,7 +155,7 @@ enum RyukSignAPI {
 	}
 
 	static func applyAuthHeaders(to request: inout URLRequest) {
-		request.setValue(request.url.flatMap { authHeaders(for: $0)["ryukSignUUID"] }, forHTTPHeaderField: "ryukSignUUID")
+		request.setValue(request.url.flatMap { authHeaders(for: $0)[authHeader] }, forHTTPHeaderField: authHeader)
 	}
 
 	// MARK: - Excluded Sources

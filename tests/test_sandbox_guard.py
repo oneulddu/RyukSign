@@ -12,6 +12,8 @@ guard = signing[signing.index('\t\tlet handler = ZsignHandler'):signing.index('\
 inject = signing[signing.index('\tprivate func _inject(for'):signing.index('\tprivate func _locateMachosAndChangeToSDK26')]
 files = (handlers / 'ZsignHandler.swift').read_text().split('\nstruct SigningValidationError:', 1)[1]
 extensions = (root / 'AppExtensionEnumerator.swift').read_text().split('\tstatic func appexNames(for app:', 1)[0] + '}'
+components = (handlers / 'AppComponents.swift').read_text().replace('import Zsign\n', '')
+replacement = (handlers / 'InjectedDylibs.swift').read_text().replace('import Zsign\n', '')
 
 program = r'''
 import Foundation
@@ -21,7 +23,7 @@ let work = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 let payload = Data("bundled guard".utf8)
 let resource = work.appendingPathComponent("SandboxEscapeBlock.dylib")
 extension Logger { static let misc = Logger(subsystem: "test", category: "guard") }
-extension String { static func localized(_ text: String, arguments: String...) -> String { text } }
+extension String { static func localized(_ text: String, arguments: String...) -> String { String(format: text, arguments: arguments) } }
 struct Bundle {
     static let main = Bundle(url: work)!
     var url: URL
@@ -38,13 +40,13 @@ extension FileManager {
     func moveFileIfNeeded(from: URL, to: URL) throws { try moveItem(at: from, to: to) }
     func uniqueTemporaryDirectory(_ name: String) -> URL { work.appendingPathComponent(UUID().uuidString) }
 }
-enum ExtensionTargeting { case all, mainOnly, selected([String]) }
+enum ExtensionTargeting: Equatable { case all, mainOnly, selected([String]) }
 struct Options {
     var replaceExistingTweaks = false
     enum InjectFolder: String { case root = "/", frameworks = "/Frameworks/" }
     enum InjectPath: String { case rpath = "@rpath", executable_path = "@executable_path" }
     var injectFolder = InjectFolder.frameworks, injectPath = InjectPath.rpath
-    var injectionFiles: [URL] = [], tweakInjections: [TweakInjectionSpec]?
+    var tweakInjections: [TweakInjectionSpec]?
     var fixFilePicker = false, blockSandboxEscape = true, experiment_replaceSubstrateWithEllekit = false
     var injectIntoExtensions = true, appIdentifier: String? = "fixture.app"
 }
@@ -52,10 +54,11 @@ enum OptionsManager { static let shared = OptionsManagerStub() }
 struct OptionsManagerStub { var options = Options() }
 struct FileConfig {
     var targeting = ExtensionTargeting.all
+    var loadsInMainApp = true, frameworks: [String] = []
     func resolvedPath(global: Options.InjectPath) -> Options.InjectPath { global }
     func resolvedFolder(global: Options.InjectFolder) -> Options.InjectFolder { global }
 }
-enum FileType { case appex }
+enum FileType { case appex, dylib }
 struct TweakInjectionFile {
     let fileURL: URL
     var fileName: String { fileURL.lastPathComponent }
@@ -65,10 +68,9 @@ struct TweakInjectionSpec { var files: [TweakInjectionFile]; var enabled = true 
 enum DebArchive {
     static func extractData(from: URL, into: URL) async throws -> [URL] { fatalError("no .deb fixtures") }
 }
-struct InjectedDylibs {
-    let app: URL
-    func remove(named: String, numbered: Bool) -> Bool { false }
-}
+enum SigningFileHandlerError: Error { case appNotFound, infoPlistNotFound, disinjectFailed }
+enum BuiltInTunnel { static func isBundled(in app: URL) -> Bool { false } }
+enum MachOReader { static func dylibs(forExecutableAt file: URL) -> [String] { [] } }
 final class SigningLog {
     static let shared = SigningLog()
     var lines: [String] = []
@@ -76,12 +78,16 @@ final class SigningLog {
     func error(_ text: String, category: String = "") { lines.append(text) }
 }
 enum Zsign {
+    static func listDylibs(appExecutable: String) -> [String] { [] }
+    static func removeDylibs(appExecutable: String, using: [String]) -> Bool { true }
+    static var injected: [String] = []
     static var reject = ""
     static var guarded = Set<String>()
     static var touchedWatch = false
     static func changeDylibPath(appExecutable: String, for old: String, with new: String) -> Bool { false }
     static func injectDyLib(appExecutable: String, with path: String, weak: Bool = true) -> Bool {
         let bundle = URL(fileURLWithPath: appExecutable).deletingLastPathComponent()
+        injected.append(bundle.lastPathComponent)
         if bundle.pathComponents.contains("Watch") { touchedWatch = true }
         if bundle.lastPathComponent == reject { return false }
         if !weak, path.hasPrefix("@loader_path/") {
@@ -92,11 +98,13 @@ enum Zsign {
     }
 }
 struct ZsignHandler {
-    init(appUrl: URL, options: Options, cert: String?) {}
+    init(appUrl: URL, options: Options, cert: String?, profile: String?, extensionProfiles: [String:String]) {}
     func disinject() async throws {}
 }
-''' + tweaks + extensions + '\nstruct SigningValidationError:' + files + r'''
+''' + tweaks + extensions + '\nstruct SigningValidationError:' + files + components + replacement + r'''
 struct Workflow {
+    @MainActor var _profile: String? { nil }
+    @MainActor func _extensionProfiles(in app: URL) throws -> [String:String] { [:] }
     let movedAppPath: URL
     let _options: Options
     let appCertificate: String? = nil
@@ -117,7 +125,7 @@ func require(_ ok: Bool, _ reason: String) throws {
     static func run() async throws {
         let managed = work.appendingPathComponent("Managed.appex")
         try makeBundle(managed)
-        for scenario in ["missing", "main", "extension", "success", "ordinary"] {
+        for scenario in ["missing", "main", "extension", "success", "ordinary", "nested", "escape"] {
             let app = work.appendingPathComponent("\(scenario)/Host.app")
             try makeBundle(app)
             try makeBundle(app.appendingPathComponent("Extensions/BuiltIn.appex"))
@@ -127,15 +135,25 @@ func require(_ ok: Bool, _ reason: String) throws {
             var options = Options()
             options.tweakInjections = [TweakInjectionSpec(files: [TweakInjectionFile(fileURL: managed)])]
             if scenario != "missing" { try payload.write(to: resource) }
-            if scenario == "ordinary" {
+            if ["ordinary", "nested", "escape"].contains(scenario) {
                 options.blockSandboxEscape = false
                 let tweak = work.appendingPathComponent("User.dylib")
                 try Data("ordinary".utf8).write(to: tweak)
-                options.injectionFiles = [tweak]
+                var file = TweakInjectionFile(fileURL: tweak, fileType: .dylib)
+                if scenario != "ordinary" {
+                    let framework = app.appendingPathComponent("Frameworks/Only.framework")
+                    if scenario == "escape" {
+                        try fm.createDirectoryIfNeeded(at: framework.deletingLastPathComponent())
+                        try fm.createSymbolicLink(at: framework, withDestinationURL: managed)
+                    } else { try makeBundle(framework) }
+                    file.config = FileConfig(targeting: .mainOnly, loadsInMainApp: false, frameworks: ["Only.framework"])
+                }
+                options.tweakInjections = [TweakInjectionSpec(files: [file])]
             }
             Zsign.reject = scenario == "main" ? "Host.app" :
                 (scenario == "extension" || scenario == "ordinary" ? "BuiltIn.appex" : "")
             Zsign.guarded = []
+            Zsign.injected = []
             Zsign.touchedWatch = false
             SigningLog.shared.lines = []
             var failure: Error?
@@ -149,16 +167,47 @@ func require(_ ok: Bool, _ reason: String) throws {
                 try require(Zsign.guarded == ["Host.app", "Managed.appex", "BuiltIn.appex"],
                             "guard missing from host, pre-existing or newly placed extension")
             case "ordinary":
-                try require(failure == nil && !successLog && Zsign.guarded.isEmpty, "ordinary tweak no longer tolerant")
+                try require(failure?.localizedDescription == "Failed to inject User.dylib" && !successLog && Zsign.guarded.isEmpty,
+                            "failed tweak did not surface to the signing caller")
+                try require(!SigningLog.shared.lines.contains("Injected User.dylib"), "reported success for failed tweak")
+            case "nested":
+                try require(failure == nil && Zsign.injected == ["Only.framework"], "wrong per-file targets")
+            case "escape":
+                try require(failure != nil && Zsign.injected.isEmpty, "injected outside the app")
             default:
                 try require(!successLog && failure != nil, "fail-open guard: \(scenario)")
                 let target = scenario == "missing" ? "SandboxEscapeBlock.dylib" : Zsign.reject
                 try require(failure?.localizedDescription.contains(target) == true, "failure did not identify \(target)")
             }
         }
+        let app = work.appendingPathComponent("Cleanup.app")
+        try makeBundle(app)
+        let dylib = app.appendingPathComponent("Remove.dylib")
+        try payload.write(to: dylib)
+        try makeBundle(app.appendingPathComponent("PlugIns/Remove.appex"))
+        try makeBundle(app.appendingPathComponent("Frameworks/Remove.framework"))
+        let components = AppComponents(app: app)
+        let removed = try components.remove(matching: ["Remove.*"])
+        try require(Set(removed) == ["Remove.dylib", "Remove.appex", "Remove.framework"], "component removal incomplete")
+        let external = work.appendingPathComponent("Outside")
+        try fm.createDirectoryIfNeeded(at: external)
+        let sentinel = external.appendingPathComponent("Keep.dylib")
+        try payload.write(to: sentinel)
+        let frameworks = app.appendingPathComponent("Frameworks")
+        try fm.removeItem(at: frameworks)
+        try fm.createSymbolicLink(at: frameworks, withDestinationURL: external)
+        do {
+            _ = try components.remove(matching: ["*.dylib"])
+            throw SigningValidationError("followed Frameworks symlink")
+        } catch SigningFileHandlerError.appNotFound {}
+        do {
+            try SigningBundleFiles.validate(app.appendingPathComponent("../Outside/Keep.dylib"), in: app)
+            throw SigningValidationError("accepted traversal")
+        } catch SigningFileHandlerError.appNotFound {}
+        try require(try Data(contentsOf: sentinel) == payload, "removed external file")
     }
     static func main() async {
-        do { try await run(); print("PASS: guard required on every final target; ordinary tweaks remain optional") }
+        do { try await run(); print("PASS: guard, tweak failure, framework targeting and cleanup containment") }
         catch { print("FAIL: \(error.localizedDescription)"); exit(1) }
     }
 }

@@ -131,6 +131,7 @@ extension ResetView {
 				Self.resetAlert(title: .localized("Reset Settings")) {
 					// The library stays, so it still has to know which apps are empty
 					let offloaded = UserDefaults.standard.stringArray(forKey: AppOffload.key)
+					try Self.resetRepositoryAccess()
 					Self.resetUserDefaults()
 					UserDefaults.standard.set(offloaded, forKey: AppOffload.key)
 				}
@@ -199,6 +200,11 @@ extension ResetView {
 		CertificateReminders.reschedule()
 	}
 	
+	@MainActor private static func resetRepositoryAccess() throws {
+		for provider in RepositoryProvider.allCases { try provider.setToken(nil) }
+		GitHubAppInfo.reset()
+	}
+
 	@MainActor static func resetUserDefaults() {
 		PublicationConsent.shared.reset()
 		UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier!)
@@ -208,6 +214,7 @@ extension ResetView {
 	}
 	
 	@MainActor static func resetAll() throws {
+		try resetRepositoryAccess()
 		clearWorkCache()
 		clearNetworkCache()
 		try resetSources()

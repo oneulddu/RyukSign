@@ -48,7 +48,7 @@ struct SourcesSettingsView: View {
 					HiddenAppsView()
 				} label: {
 					LabeledContent {
-						Text(verbatim: "\(_collections.hiddenApps.count)")
+						Text(verbatim: "\(_collections.hidden.count)")
 					} label: {
 						HStack(spacing: 8) {
 							Text(.localized("Hidden Apps"))
@@ -71,6 +71,15 @@ struct SourcesSettingsView: View {
 					UserAgentView()
 				}
 				.settingsAnchor(.localized("User-Agent"))
+				NavigationLink {
+					GitHubTokensView()
+				} label: {
+					HStack(spacing: 8) {
+						Text(.localized("GitHub Tokens"))
+						NewTag(setting: "gitHubTokens")
+					}
+				}
+				.settingsAnchor(.localized("GitHub Tokens"))
 			}
 
 			NBSection(.localized("Cache")) {

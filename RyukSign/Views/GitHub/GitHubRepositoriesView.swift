@@ -127,6 +127,9 @@ struct GitHubReleasesView: View {
 		let latestID = GitHubRepository.latestStable(in: releases)?.id
 		List {
 			header(releases)
+			if let source = GitHubSource(repo.webURL) {
+				GitHubTokenPicker(source: source.id) { Label(String.localized("GitHub Token"), systemImage: "key") }
+			}
 			if !isSaved {
 				Section {
 					Text(String.localized("Save this repository to browse and download its releases."))

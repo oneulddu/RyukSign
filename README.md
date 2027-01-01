@@ -20,11 +20,14 @@ From Feather:
 
 Added in RyukSign:
 
-- **Tweak Manager:** import, organize and inject `.dylib`, `.deb`, `.framework`, `.bundle` and `.appex` files, with per file settings and a dependency inspector
+- **Tweak Manager:** import and organize `.dylib`, `.deb`, `.framework`, `.bundle` and `.appex` files, inspect dependencies and choose which app, extensions or frameworks load each tweak
+- **Signing:** sign in batches, use separate provisioning profiles for extensions and automatically remove matching libraries or extensions
 - **Downloads:** background downloads with Live Activities, Dynamic Island and an in-app overlay
 - **File Transfer:** upload IPAs and tweaks from a browser or mount over WebDAV, with optional password
-- **Updates:** see which Library apps have a newer version in your sources, pick or pin the source, or ignore an app
-- **Sources:** offline copies that open instantly, favorites, sorting and combined news
+- **Updates:** update Library apps together, pin a source or mod, or ignore an app. Updates pause while a pinned source is unavailable
+- **Sources:** offline copies that open instantly, favorites, groups, hidden apps, sorting, combined news and GitHub releases
+- **Developer tools:** open apps with JIT and search live device logs on supported devices
+- **Escape Scan:** check apps for sandbox escape attempts and add a guard when signing
 - Curated repositories and a configurable tab bar
 
 ## How it works
@@ -33,7 +36,7 @@ Apps are signed on device with Zsign using your certificate pair, then installed
 
 **Local server.** RyukSign hosts the IPA on a local HTTPS server (certificates from [backloop.dev](https://backloop.dev/)) and opens `itms-services://?action=download-manifest&url=<PLIST_URL>`. On iOS 18 this needs the `Associated Domains`, `Custom Network Protocol`, `MDM Managed Associated Domains` and `Network Extensions` entitlements. Without them, the manifest can be served by an external server such as [plistserver](https://github.com/nekohaxx/plistserver) while the IPA stays local.
 
-**Pairing.** With a [pairing file](https://github.com/jkcoxson/idevice_pair) and a VPN, RyukSign connects to `10.7.0.1` over AFC, uploads the IPA to `/PublicStaging/` and installs it directly, like `ideviceinstaller` but on device. A computer is needed once to create the pairing file.
+**Pairing.** With a [pairing file](https://github.com/jkcoxson/idevice_pair), RyukSign connects over a loopback VPN (`10.7.0.1`) or directly on supported devices, uploads the IPA to `/PublicStaging/` over AFC and installs it like `ideviceinstaller` but on device. A computer is needed once to create the pairing file.
 
 ## Download
 
@@ -65,6 +68,7 @@ Read the [contribution guide](.github/CONTRIBUTING.md).
 - [Zsign](https://github.com/zhlynn/zsign), on-device signing
 - [ElleKit](https://github.com/tealbathingsuit/ellekit), tweak injection
 - [LiveContainer](https://github.com/LiveContainer/LiveContainer), fixes and help
+- [StikDebug](https://github.com/StikDebug/StikDebug), inspiration for JIT and Console
 - [Nuke](https://github.com/kean/Nuke), image caching
 - [Asspp](https://github.com/Lakr233/Asspp), HTTP server reference
 - [plistserver](https://github.com/nekohaxx/plistserver), hosted at https://api.palera.in

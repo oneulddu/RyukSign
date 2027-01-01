@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import sys
-from test_source_updates import STUBS, declaration, github_repository_parser, production, repository
+from test_source_updates import STUBS, declaration, github_repository_parser, production, repository, ranking, update_dependencies
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'RyukSign/Backend/Observable/BackupManager.swift').read_text()
@@ -28,6 +28,15 @@ extension String {
 var library = URL(fileURLWithPath: "/unused")
 struct AltSource { var sourceURL: URL?; var identifier: String?; var name: String?; var iconURL: URL?; var provenance:String? = "ordinary" }
 enum RyukSignAPI { static func isPremiumSource(_ url: URL) -> Bool { url.host == "premium.example" } }
+enum PremiumAuthority { static let hasOrigins = false }
+enum ProvisioningProfile { enum Failure: Error { case duplicate } }
+final class SourcesViewModel { static let shared = SourcesViewModel(); var anonymousEndpoints = Set<URL>() }
+final class OptionsManager {
+    struct Options { var alwaysRemove = [String]() }
+    static let shared = OptionsManager()
+    var options = Options()
+    func saveOptions() {}
+}
 final class CertificatePair { var uuid: String?; var nickname:String?, password:String?, expiration:Date?; var ppQCheck=false; init(_ id: String) { uuid = id } }
 final class Storage {
     static let selectedCertUUIDKey = "feather.selectedCertUUID", selectedCertIndexKey = "feather.selectedCert"
@@ -50,7 +59,16 @@ final class Storage {
     func requireReady() throws {}
     func getAllCertificates() -> [CertificatePair] { certificates }
     enum Kind {case certificate, provision}
-    func getFile(_ kind:Kind, from cert:CertificatePair)->URL? {nil}
+    func getFile(_ kind:Kind, from cert:CertificatePair)->URL? {
+        let directory = FileManager.default.certificates(cert.uuid!)
+        let items = try? FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)
+        return items?.first { $0.pathExtension == (kind == .provision ? "mobileprovision" : "p12") }
+    }
+    func addProfile(_ url: URL, to cert:CertificatePair) throws {
+        let folder = FileManager.default.certificates(cert.uuid!).appendingPathComponent("Profiles")
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        try FileManager.default.copyItem(at:url,to:folder.appendingPathComponent(url.lastPathComponent))
+    }
     func selectedCertificate()->CertificatePair? {getCertificate(byUUID:selectedUUID)}
     var selfUpdateCertificateUUID:String? { selfUpdateUUID }
     func getCertificate(byUUID uuid: String?) -> CertificatePair? {
@@ -78,11 +96,13 @@ final class UserDefaults {
     func dictionaryRepresentation()->[String:Any] {registered.merging(saved) { _, saved in saved }}
     func persistentDomain(forName name:String)->[String:Any]? {saved}
     func object(forKey key:String)->Any? {saved[key]}
+    func dictionary(forKey key:String)->[String:Any]? {saved[key] as? [String:Any]}
     func string(forKey key:String)->String? {saved[key] as? String}
     func bool(forKey key:String)->Bool {saved[key] as? Bool ?? false}
     func data(forKey key:String)->Data? {saved[key] as? Data}
     func stringArray(forKey key:String)->[String]? {saved[key] as? [String]}
     func set(_ value: Any?, forKey: String) { writes += 1; saved[forKey] = value }
+    func removeObject(forKey key:String) { saved.removeValue(forKey:key) }
 }
 struct TweakFolder: Codable { let id:UUID; let name:String }
 struct TweakComponent: Codable { let fileName:String; let fileSize:Int64 }
@@ -146,7 +166,7 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
  var pins:[String:AppOrigin] = [:], updates = [1], libraryKeys = Set<String>(), _task:Task<Void,Never>?
  var _byLibraryUUID = [String:Int](), _githubByUUID = [String:Int](), _githubKeys = [String:String]()
  let _trigger = PassthroughSubject<Void,Never>()
-''' + declaration(checker,"static func persistedPins(") + "\n" + declaration(checker,"func reloadPreferences(") + "\n" + checker[checker.index("struct SourceSnapshot:"):] + "\n" + declaration((root / 'RyukSign/Backend/GitHub/PremiumOrigin.swift').read_text(),'struct PremiumOrigin:') + '\n' + declaration((root / 'RyukSign/Backend/GitHub/PremiumOrigin.swift').read_text(),'enum SourceProvenance:') + '\n' + (root/'RyukSign/Backend/Observable/SourceCollections.swift').read_text().split('// MARK: Apps')[0].replace('import AltSourceKit', 'import Combine') + '}\n' + r'''
+''' + declaration(checker,"static func persistedPins(") + "\n" + declaration(checker,"func reloadPreferences(") + "\n" + ranking(checker) + "\n" + declaration((root / 'RyukSign/Backend/GitHub/PremiumOrigin.swift').read_text(),'struct PremiumOrigin:') + '\n' + declaration((root / 'RyukSign/Backend/GitHub/PremiumOrigin.swift').read_text(),'enum SourceProvenance:') + '\n' + update_dependencies() + '\n' + r'''
 @main struct Check {
     static func main() async throws {
         let fm = FileManager.default
@@ -201,13 +221,17 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
             let leakedPin = AppOrigin(source:dirty.absoluteString,appID:"app",name:nil,version:nil)
             let settings: [String:Any] = ["RyukSign.updatePins":try JSONEncoder().encode(["safe":cleanPin,"bad":leakedPin,login.absoluteString:cleanPin]),
                                       "RyukSign.excludedSourceIdentifiers":["clean",login.absoluteString,fragment.absoluteString],
-                                      "RyukSign.githubRepositories":["owner/app"]]
-            func checkSettings(_ values:[String:Any]) throws {
+                                      "RyukSign.githubRepositories":["owner/app"],"RyukSign.gitHubTokens":"sentinel-PAT",
+                                      "RyukSign.gitHubTokenSources":["github.com/owner/app":"fixture"],
+                                      "RyukSign.vault.gitHubTokens":"sentinel-PAT"]
+            func checkSettings(_ values:[String:Any], restoring:Bool = false) throws {
             let plist = try PropertyListSerialization.data(fromPropertyList:values,format:.xml,options:0)
             let dict = try PropertyListSerialization.propertyList(from:plist,format:nil) as! [String:Any]
             let pins = try JSONDecoder().decode([String:AppOrigin].self,from:dict["RyukSign.updatePins"] as! Data)
             assert(pins == ["safe":cleanPin] && dict["RyukSign.excludedSourceIdentifiers"] as? [String] == ["clean"])
-            assert(dict["RyukSign.githubRepositories"] as? [String] == ["owner/app"],"standalone GitHub repository missing from backup")
+            assert(dict["RyukSign.githubRepositories"] as? [String] == (restoring ? ["owner/app"] : []),
+                   "standalone GitHub repositories may be restored but need anonymous evidence to export")
+            assert(dict["RyukSign.gitHubTokenSources"] == nil && !String(decoding:plist,as:UTF8.self).contains("sentinel-PAT"))
             }
             UserDefaults.standard.saved = settings
             let manager = BackupManager()
@@ -226,7 +250,7 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
             let summary = try manager.restore(mixed,components:[.sources,.settings])
             assert(summary.lines.contains("Sources: 1 added, 3 skipped"))
             assert(Storage.shared.restored.count == 1 && Storage.shared.restored[0].identifier == "clean" && Storage.shared.restored[0].iconURL == nil)
-            try checkSettings(UserDefaults.standard.saved)
+            try checkSettings(UserDefaults.standard.saved,restoring:true)
         }
         for duplicate in [valid, valid.lowercased()] {
             var rejected = false
@@ -300,6 +324,7 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
         Storage.shared.rows += malformed.map { AltSource(sourceURL:URL(string:$0),identifier:"invalid "+$0) }
         Storage.shared.rows.append(AltSource(sourceURL:URL(string:"HTTPS://H%C3%BCst.example/other.json"),identifier:"encoded-idn"))
         Storage.shared.rows += [
+            AltSource(sourceURL:URL(string:"https://github.com/Owner/Repo?nightlies=1"),identifier:"github.com/owner/repo"),
             AltSource(sourceURL:URL(string:"https://[2001:db8::a]/repo.json"),identifier:"legacy-ipv6",provenance:nil),
             AltSource(sourceURL:URL(string:"https://public.example/v6"),identifier:"v6-icon",
                       iconURL:URL(string:"https://[2001:0db8:0:0:0:0:0:000a]/repo.json"))]
@@ -308,26 +333,53 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
         assert(visible.first { $0.identifier == "ordinary" }?.iconURL == nil,"encoded-host alias escaped as a backup icon")
         assert(Set(visible.map(\.identifier)) == ["ordinary","different","v6-icon"] && visible.allSatisfy {$0.iconURL == nil},
                "canonical legacy endpoint escaped via manifest")
+        let publicEndpoint = URL(string:"https://github.com/Public-Org/App")!
+        Storage.shared.rows.append(AltSource(sourceURL:publicEndpoint,identifier:"github.com/public-org/app"))
+        let verifiedLab = URL(string:"https://gitlab.com/team/public/-/raw/main/apps.json")!
+        let privateLab = URL(string:"https://gitlab.com/team/private/-/raw/main/apps.json")!
+        Storage.shared.rows.append(AltSource(sourceURL:verifiedLab,identifier:"public-lab"))
+        Storage.shared.rows.append(AltSource(sourceURL:privateLab,identifier:"private-lab"))
+        SourcesViewModel.shared.anonymousEndpoints = [publicEndpoint,verifiedLab]
         UserDefaults.standard.saved = [:]
         SourceCollections.shared.toggleFavorite(verified)
         SourceCollections.shared.toggleFavorite(ordinary)
         let protected = [verifiedID,"legacy","legacy-alias",variant.absoluteString,unknownID,"https://premium.example/other"] + malformed
         let clean = AppOrigin(source:"ordinary",appID:"app",name:nil,version:nil)
         var pins = ["safe":clean,variant.absoluteString:clean]
+        let nightly = "github.com/owner/repo/actions", privateApp = "github.com/owner/repo/example"
+        let skippedKey = SkippedUpdatesManager.defaultsKey
+        let safeIDs = ["safe","com.example.app","github.com/public-org/app/example",verifiedLab.absoluteString]
+        let skipped = safeIDs + [nightly,privateApp,"https://api.github.com/repos/owner/repo/releases",privateLab.absoluteString]
+        for restoring in [false,true] {
+            let malformedIDs: [Any] = ["com.example.app",42]
+            assert(BackupManager.safeSettings([skippedKey:malformedIDs],restoring:restoring)[skippedKey] == nil,
+                   "non-string skipped IDs must fail closed")
+        }
+        let visibleFilter = SourceFilter(keywords:["Example"])
+        let filters = [visibleFilter, SourceFilter(keywords:[privateApp]), SourceFilter(keywords:["Team"],sources:[nightly])]
+        pins["other"] = AppOrigin(source:"ordinary",appID:privateApp,name:nil,version:nil)
         pins["unattributed"] = AppOrigin(source:nil,appID:"app",name:nil,version:nil)
         for (i,id) in protected.enumerated() {pins["blocked-\(i)"] = AppOrigin(source:id,appID:"app",name:nil,version:nil)}
         let preferences: [String:Any] = [
+            skippedKey:skipped,
             "RyukSign.notifyFutureFlag":true,"RyukSign.notifyAppUpdates":true,"RyukSign.notifySourceNews":true,"RyukSign.onboarding.state":"complete",
             "RyukSign.favoriteSources":UserDefaults.standard.stringArray(forKey:"RyukSign.favoriteSources")! + Array(protected.dropFirst()),
             "RyukSign.excludedSourceIdentifiers":["ordinary"] + protected,
-            "RyukSign.githubRepositories":["acme/private","public-org/app","acme/restrictedid","acme/privateicon"] + protected,
+            "RyukSign.githubRepositories":["acme/private","public-org/app","acme/restrictedid","acme/privateicon","OWNER/repo"] + protected,
+            "RyukSign.hiddenApps":["com.example.safe","github.com/public-org/app/example",nightly,privateApp,"ordinary|" + privateApp,"GitHub.com/acme/private/actions/mod"],
+            "RyukSign.sourceFilters":try JSONEncoder().encode(filters),
             "RyukSign.updatePins":try JSONEncoder().encode(pins), "RyukSign.appearance":"light"]
         func checkPreferences(_ settings:[String:Any]) throws {
+            assert(settings[skippedKey] as? [String] == safeIDs,"private or orphaned provider ID escaped skipped updates")
             assert(["RyukSign.notifyAppUpdates","RyukSign.notifySourceNews","RyukSign.onboarding.state"].allSatisfy { settings[$0] == nil })
             if settings["RyukSign.notifyFutureFlag"] != nil { print("FAIL: future notification consent escaped"); exit(1) }
             assert(settings["RyukSign.favoriteSources"] as? [String] == ["ordinary"],"protected favorite escaped settings")
             assert(settings["RyukSign.excludedSourceIdentifiers"] as? [String] == ["ordinary"])
             assert(settings["RyukSign.githubRepositories"] as? [String] == ["public-org/app"],"mixed-case protected GitHub repository escaped settings")
+            assert(settings["RyukSign.hiddenApps"] as? [String] == ["com.example.safe","github.com/public-org/app/example"],
+                   "hidden GitHub app lacks matching anonymous source evidence")
+            let restoredFilters = try JSONDecoder().decode([SourceFilter].self,from:settings["RyukSign.sourceFilters"] as! Data)
+            assert(restoredFilters == [visibleFilter],"private GitHub identifier escaped filter settings")
             let saved = try JSONDecoder().decode([String:AppOrigin].self,from:settings["RyukSign.updatePins"] as! Data)
             assert(saved == ["safe":clean])
         }
@@ -342,9 +394,7 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
         assert(Set(packed.keys) == ["manifest.json","settings.plist"],"installation-local files reached the archive")
         try checkPreferences(PropertyListSerialization.propertyList(from:packed["settings.plist"]!,format:nil) as! [String:Any])
         var injected = Dictionary(uniqueKeysWithValues:witnesses.map { ("LocalPublication/"+$0,Data("restored-state".utf8)) })
-        var restoredPreferences = preferences
-        restoredPreferences[SkippedUpdatesManager.defaultsKey] = ["safe"]
-        injected["settings.plist"] = try PropertyListSerialization.data(fromPropertyList:restoredPreferences,format:.binary,options:0)
+        injected["settings.plist"] = try PropertyListSerialization.data(fromPropertyList:preferences,format:.binary,options:0)
         let inputSettings = try await manager.open(fixture(manifest([]),files:injected),password:"")
         UserDefaults.standard.saved = [:]
         let warm = AppUpdateChecker.shared, ignores = SkippedUpdatesManager.shared
@@ -364,6 +414,11 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
         assert(after.stamp != nil && before.stamp != after.stamp && after.ids.isEmpty,"restored ignores must immediately change library evidence and mute the update")
         for path in witnesses { let bytes = try Data(contentsOf:local.appendingPathComponent(path)); assert(bytes == Data("private-state".utf8)) }
         try checkPreferences(UserDefaults.standard.saved)
+        Storage.shared.rows.removeAll { $0.identifier == "github.com/owner/repo" || $0.sourceURL == privateLab }
+        UserDefaults.standard.saved = preferences
+        let orphaned = try await manager.makeBackup(password:"test",components:[.settings])
+        let orphanedFiles = try payload(orphaned)
+        try checkPreferences(PropertyListSerialization.propertyList(from:orphanedFiles["settings.plist"]!,format:nil) as! [String:Any])
         Storage.shared.rows.removeAll { $0.provenance == "verifiedCatalog" }
         UserDefaults.standard.saved = preferences
         let afterReset = try await manager.makeBackup(password:"test",components:[.settings])
@@ -384,6 +439,7 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
                Storage.shared.restored.allSatisfy {$0.iconURL == nil},"malformed manifest host reached storage")
         Storage.shared.unreadableClassification = true
         assert(BackupManager.safeSettings(preferences) as? [String:String] == ["RyukSign.appearance":"light"])
+        assert(BackupManager.safeSettings(preferences,restoring:true)[skippedKey] == nil,"restored skips require classification")
         Storage.shared.unreadableClassification = false
         Storage.shared.rows = []
         Storage.shared.restored = []
@@ -403,6 +459,33 @@ struct PublicAcquisition:Codable { static func persisted(_ id:String?) throws ->
         assert(saved == [explicit:"dark",unselected:"#123456"] && Set(portableFiles.keys) == ["settings.plist","manifest.json"])
         let metadata = try JSONDecoder().decode(BackupManifest.self,from:portableFiles["manifest.json"]!)
         assert(metadata.certificates.count == 1 && metadata.certificates[0].password == nil && metadata.selectedCertUUID == nil)
+        let owner = fm.certificates(valid)
+        let profile = owner.appendingPathComponent("Profiles/\(UUID()).mobileprovision")
+        try fm.createDirectory(at:profile.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try fm.createSymbolicLink(at:profile,withDestinationURL:sentinel)
+        do { _ = try await manager.makeBackup(password:"test",components:[.certificates]); fatalError("linked profile admitted") }
+        catch BackupManager.Failure.unsafeFile {}
+        try fm.removeItem(at:profile)
+        try Data("extension".utf8).write(to:profile)
+        let withProfile = try await manager.makeBackup(password:"test",components:[.certificates])
+        let profileFiles = try payload(withProfile)
+        assert(Set(profileFiles.keys) == ["manifest.json","certs/\(valid)/Profiles/\(profile.lastPathComponent)"])
+        try fm.removeItem(at:profile)
+        let profilePreview = try await manager.open(withProfile,password:"test")
+        let selectedProfiles = Set(profilePreview.items.map(\.id))
+        let linkedPrimary = owner.appendingPathComponent("linked.mobileprovision")
+        try fm.createSymbolicLink(at:linkedPrimary,withDestinationURL:sentinel)
+        do { _ = try await manager.restore(profilePreview,selected:selectedProfiles); fatalError("linked primary admitted") }
+        catch BackupManager.Failure.unsafeFile {}
+        try fm.removeItem(at:linkedPrimary)
+        for name in ["certificate.mobileprovision","cert.mobileprovision","My Distribution Profile.mobileprovision"] {
+            let main = owner.appendingPathComponent(name)
+            try Data("main".utf8).write(to:main)
+            _ = try await manager.restore(profilePreview,selected:selectedProfiles)
+            assert(try! Data(contentsOf:profile) == Data("extension".utf8))
+            try fm.removeItem(at:main)
+            try fm.removeItem(at:profile)
+        }
 
         let firstTweak = UUID(), secondTweak = UUID(), version = UUID()
         let tweakFolder = TweakFolder(id:UUID(),name:"Utilities")
@@ -549,7 +632,7 @@ with tempfile.TemporaryDirectory(prefix='ryuksign-backup-check-') as directory:
     swift = Path(directory) / 'Check.swift'
     binary = Path(directory) / 'check'
     if "--mutate-notify" in sys.argv:
-        program = program.replace('.appearance: ["appearance"]', '.appearance: ["appearance", "notifyFutureFlag"]')
+        program = program.replace('(.appearance, .preference, ["appearance"])', '(.appearance, .preference, ["appearance", "notifyFutureFlag"])')
     if "--mutate-reload" in sys.argv:
         assert program.count("AppUpdateChecker.shared.reloadPreferences()") == 1
         program = program.replace("AppUpdateChecker.shared.reloadPreferences()", "")

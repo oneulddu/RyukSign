@@ -64,20 +64,15 @@ struct SourcesAddView: View {
 	@State private var _isSavingSource = false
 	@State private var _sourceURL = ""
 	@State private var _userAgent: String?
+	@ObservedObject private var _gitHubTokens = GitHubTokens.shared
 	@State private var _showRyukErrorAlert = false
-	@ObservedObject private var _gitHub = GitHubSources.shared
-
-	/// Only bare `owner/repo` or a github.com repository page parses, so AltStore source URLs never land here.
-	private var _gitHubCandidate: GitHubRepository? {
-		let text = _sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
-		return text.isEmpty ? nil : try? GitHubRepository(text)
-	}
 
 	// MARK: Body
 	var body: some View {
 		NBNavigationView(.localized("Add Source"), displayMode: .inline) {
 			formContent
 				.toolbar { toolbarContent }
+				.animation(.default, value: GitHubSource(text: _sourceURL) != nil)
 				.animation(.default, value: _filteredRecommendedSourcesData.map { $0.data.id ?? "" })
 				.alert("Failed to Load Ryuk Repos", isPresented: $_showRyukErrorAlert) {
 					Button("OK", role: .cancel) { }
@@ -139,7 +134,7 @@ struct SourcesAddView: View {
 	@ViewBuilder
 	var sourceURLSection: some View {
 		NBSection(.localized("Source URL")) {
-			TextField(.localized("Enter Source URL"), text: $_sourceURL)
+			TextField(.localized("AltStore or GitHub URL"), text: $_sourceURL)
 				.keyboardType(.URL)
 				.textInputAutocapitalization(.never)
 				.autocorrectionDisabled()
@@ -150,18 +145,18 @@ struct SourcesAddView: View {
 			} label: {
 				Label(String.localized("Paste from Clipboard"), systemImage: "doc.on.clipboard")
 			}
-			if let repository = _gitHubCandidate {
-				VStack(alignment: .leading, spacing: 4) {
-					Label(String.localized("GitHub Repository"), image: "GitHubMark")
-						.font(.subheadline.bold())
-					Text(repository.webURL.absoluteString)
-						.font(.caption)
-						.foregroundStyle(.secondary)
-					Text(_gitHub.repositories.contains(repository)
-						? String.localized("This repository is already saved.")
-						: String.localized("Saving adds this repository so you can browse its IPA and TIPA releases."))
-						.font(.caption)
-						.foregroundStyle(.secondary)
+			if let gitHub = GitHubSource(text: _sourceURL) {
+				Toggle(.localized("Pre-releases"), isOn: _binding(\.prereleases, of: gitHub))
+				Toggle(.localized("Nightly Builds"), isOn: _binding(\.nightlies, of: gitHub))
+					.disabled(_gitHubTokens.all.isEmpty)
+				if _gitHubTokens.all.count > 1 {
+					GitHubTokenPicker(source: gitHub.id) { Text(.localized("GitHub Token")) }
+				} else {
+					NavigationLink {
+						GitHubTokensView()
+					} label: {
+						LabeledContent(.localized("GitHub Token"), value: _gitHubTokens.all.first?.name ?? .localized("None"))
+					}
 				}
 			}
 			NavigationLink {
@@ -173,9 +168,23 @@ struct SourcesAddView: View {
 				LabeledContent(String.localized("User-Agent"), value: _userAgent == nil ? String.localized("Default") : .localized("Custom"))
 			}
 		} footer: {
-			Text(.localized("Enter an AltStore source URL, or a GitHub repository (owner/repo or a github.com link) to browse its releases."))
-			Text(verbatim: "[\(String.localized("Learn more about how to setup a repository..."))](https://faq.altstore.io/developers/make-a-source)")
+			if GitHubSource(text: _sourceURL) != nil {
+				Text(.localized("Nightly builds come from GitHub Actions. They and private repositories need a token."))
+			} else {
+				Text((try? AttributedString(markdown: .localized("Add an AltStore repository, or a GitHub repository with IPAs in its releases.") + " [\(String.localized("Learn more about how to setup a repository..."))](https://faq.altstore.io/developers/make-a-source)")) ?? AttributedString())
+			}
 		}
+	}
+
+	private func _binding(_ option: WritableKeyPath<GitHubSource, Bool>, of gitHub: GitHubSource) -> Binding<Bool> {
+		Binding(
+			get: { gitHub[keyPath: option] },
+			set: { isOn in
+				var gitHub = gitHub
+				gitHub[keyPath: option] = isOn
+				_sourceURL = gitHub.url.absoluteString
+			}
+		)
 	}
 
 	@ViewBuilder
@@ -431,17 +440,6 @@ struct SourcesAddView: View {
 			) {
 				if _sourceURL.isEmpty {
 					dismiss()
-					return
-				}
-
-				if let repository = _gitHubCandidate {
-					do {
-						try _gitHub.add(repository)
-						Toast.success("Successfully added \(repository.id)")
-						dismiss()
-					} catch {
-						Toast.error(error.localizedDescription, duration: .sticky)
-					}
 					return
 				}
 

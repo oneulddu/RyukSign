@@ -93,12 +93,7 @@ enum GitHubClient {
 
 	static func get<T: Decodable>(_ type: T.Type, requests: RepositoryRequests, onDenial: ((RepositoryRequests.Rejection) async -> Void)? = nil,
 								  willAttempt: (RepositoryRequests) throws -> Void = { _ in }) async throws -> (value: T, authenticated: Bool) {
-		let result = try await requests.perform(onDenial: onDenial, willAttempt: willAttempt) { attempt in
-			let (data, response) = try await NBFetchService.uncachedData(for: attempt.request)
-			guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-			guard (200..<300).contains(http.statusCode) else { throw NBHTTPFailure(http) }
-			return try JSONDecoder().decode(type, from: data)
-		}
+		let result = try await requests.fetch(type, willAttempt: willAttempt, onDenial: onDenial)
 		return (result.value, result.attempt.isAuthenticated)
 	}
 }

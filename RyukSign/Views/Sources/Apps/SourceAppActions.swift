@@ -21,8 +21,9 @@ struct LibraryCopy: Equatable {
 
 @MainActor
 enum SourceAppActions {
+	/// For menus, Version History has all of them
 	static func versions(of app: ASRepository.App) -> [ASRepository.App.Version?] {
-		app.versions.flatMap { $0.isEmpty ? nil : $0.map { Optional($0) } } ?? [nil]
+		app.versions.flatMap { $0.isEmpty ? nil : $0.prefix(20).map { Optional($0) } } ?? [nil]
 	}
 
 	static func title(of version: ASRepository.App.Version?, in app: ASRepository.App) -> String {
@@ -37,6 +38,10 @@ enum SourceAppActions {
 		UIPasteboard.general.string = (version?.downloadURL ?? app.currentDownloadUrl)?.absoluteString
 	}
 
+	static func gitHubPage(of app: ASRepository.App, in repository: ASRepository) -> URL? {
+		GitHubSource(repository)?.page(for: app.id)
+	}
+
 	static func openAppStore(_ bundleID: String) {
 		AppStoreHelper.openAppStore(for: bundleID)
 	}
@@ -49,13 +54,13 @@ enum SourceAppActions {
 			guard let uuid = item.uuid else { return nil }
 			let origin = origins[uuid]
 			let isSameFile = origin?.downloadURL != nil && origin?.downloadURL == app.currentDownloadUrl
-			let isSameApp = app.id.map { !$0.isEmpty && ($0 == item.originalIdentifier || $0 == item.identifier) } ?? false
+			let isSameApp = app.id.map { !$0.isEmpty && ($0 == item.originalIdentifier || $0 == item.identifier || (app.bundleID == nil && $0 == origin?.appID)) } ?? false
 			guard isSameFile || isSameApp || item.name?.lowercased() == name else { return nil }
 			return LibraryCopy(
 				uuid: uuid,
 				isSigned: item.isSigned,
 				isOffloaded: AppOffload.shared.contains(item),
-				version: origin?.version ?? item.version ?? "",
+				version: AppUpdateChecker.installedVersion(source: origin?.version, bundle: item.version ?? ""),
 				isSameFile: isSameFile
 			)
 		}
@@ -82,6 +87,33 @@ enum SourceAppActions {
 			collections.setHidden([key], hidden: false)
 		}, commit: {})
 	}
+
+	static func developer(of app: ASRepository.App) -> String? {
+		let name = app.developer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+		return name.isEmpty ? nil : name
+	}
+
+	static func hide(developer: String, in repository: ASRepository) {
+		let filter = SourceFilter(keywords: [developer], fields: [.developer], isExact: true, sources: [SourceCollections.key(of: repository)])
+		SourceCollections.shared.save(filter)
+		Toast.undo(.localized("Hid %@", arguments: developer), systemImage: "eye.slash", restore: {
+			SourceCollections.shared.delete(filter)
+		}, commit: {})
+	}
+
+	static func delete(_ filter: SourceFilter) {
+		let collections = SourceCollections.shared
+		guard let saved = collections.hidden.filters.first(where: { $0.id == filter.id }) else { return }
+		collections.delete(saved)
+		Toast.undo(.localized("Deleted %@", arguments: saved.title), systemImage: "trash", restore: {
+			collections.save(saved)
+		}, commit: {})
+	}
+
+	static func addFilter(for app: ASRepository.App, in repository: ASRepository) {
+		let name = app.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+		SourceFilterEditorView.present(SourceFilter(keywords: name.isEmpty ? [] : [name], sources: [SourceCollections.key(of: repository)]))
+	}
 }
 
 struct SourceAppMenu: View {
@@ -107,9 +139,15 @@ struct SourceAppMenu: View {
 			_collections.toggleFavorite(app, in: repository)
 		}
 
-		if let bundleID = app.id {
+		if let bundleID = app.bundleID {
 			Button(.localized("View on App Store"), systemImage: "bag") {
 				SourceAppActions.openAppStore(bundleID)
+			}
+		}
+
+		if let page = SourceAppActions.gitHubPage(of: app, in: repository) {
+			Button(.localized("Open in GitHub"), systemImage: "arrow.up.forward.app") {
+				UIApplication.shared.open(page)
 			}
 		}
 
@@ -135,23 +173,36 @@ struct SourceAppMenu: View {
 
 		if let bundleID = app.id {
 			Section {
-				if _collections.isHidden(app, in: repository) {
+				if let filter = _collections.hidden.filter(hiding: app, in: repository) {
+					Button(.localized("Edit Filter"), systemImage: "eye") {
+						SourceFilterEditorView.present(filter)
+					}
+				} else if _collections.hidden.containsKey(of: app, in: repository) {
 					Button(.localized("Unhide"), systemImage: "eye") {
 						_collections.unhide(app, in: repository)
 					}
 				} else {
 					Menu {
-						Button(.localized("In This Source"), systemImage: "eye.slash") {
+						Button(.localized("In This Source"), systemImage: "square.3.layers.3d.top.filled") {
 							SourceAppActions.hide(app, in: repository)
 						}
-						Button(.localized("In All Sources"), systemImage: "eye.slash.circle") {
+						Button(.localized("In All Sources"), systemImage: "square.3.layers.3d") {
 							SourceAppActions.hide(app, in: nil)
+						}
+						if let developer = SourceAppActions.developer(of: app) {
+							Button(String.localized("All from %@", arguments: developer), systemImage: "person.crop.circle.badge.xmark") {
+								SourceAppActions.hide(developer: developer, in: repository)
+							}
+						}
+						Button(.localized("New Filter"), systemImage: "text.magnifyingglass") {
+							SourceAppActions.addFilter(for: app, in: repository)
 						}
 					} label: {
 						Label(.localized("Hide App"), systemImage: "eye.slash")
 					}
 				}
-				if let key = updateKey ?? (AppUpdateChecker.shared.libraryKeys.contains(bundleID) ? bundleID : nil) {
+				if let key = updateKey ?? AppUpdateChecker.shared.key(for: app) {
+					UpdateSourceButton(key: key, sourceID: sourceID)
 					let isIgnored = SkippedUpdatesManager.shared.isIgnored(key)
 					Button(
 						isIgnored ? .localized("Resume Updates") : .localized("Ignore Updates"),

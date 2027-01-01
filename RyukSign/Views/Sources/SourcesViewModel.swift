@@ -63,6 +63,7 @@ final class SourcesViewModel: ObservableObject {
 			let headers = RyukSignAPI.authHeaders(for: url)
 			return try RepositoryRequests(primary: RepositoryAttempt(RyukSignAPI.catalogURL(for: url), access: .premium(headers["ryukSignUUID"], kind), headers: headers, cacheable: false))
 		}
+		if let source = GitHubSource(url) { return try source.requests() }
 		return try RepositoryProvider.requests(for: url)
 	}
 
@@ -92,6 +93,13 @@ final class SourcesViewModel: ObservableObject {
 			if case let .verifiedPublic(repo,path) = value.observation { return (row,repo,path) }
 		}
 		return nil
+	}
+
+	@MainActor var anonymousEndpoints: Set<URL> {
+		Set(evidence.compactMap { row, item in
+			guard case let .verifiedPublic(_, hops) = item.observation, row.sourceURL == hops.first else { return nil }
+			return row.sourceURL
+		})
 	}
 
 	/// Nil means the requested asset no longer belongs to this source.
@@ -129,6 +137,30 @@ final class SourcesViewModel: ObservableObject {
 
 	private func key(for sources: [AltSource]) -> Set<String> {
 		Set(sources.compactMap { $0.sourceURL?.absoluteString })
+	}
+
+	@MainActor
+	func refreshGitHubIcons() {
+		sources = sources.mapValues(GitHubAppInfo.applyIcons)
+	}
+
+	@MainActor
+	func olderVersions(for app: ASRepository.App, page: Int) async throws -> (versions: [ASRepository.App.Version], hasMore: Bool) {
+		guard let id = app.id, let sourceID = app.sourceIdentifier,
+			  let (row, repository) = sources.first(where: { $0.key.identifier == sourceID && $0.value.apps.contains { $0.uuid == app.uuid } }),
+			  let url = row.sourceURL, let source = GitHubSource(repository), source.id == GitHubSource(url)?.id,
+			  !RyukSignAPI.isPremiumSource(url) else { throw RepositoryError.invalidURL }
+		var requests = try source.requests(page: page)
+		if let agent = UserAgentSettings.value(forSource: sourceID) { requests.setUserAgent(agent) }
+		let result = try await source.versions(of: id, page: page, requests: requests)
+		try Task.checkCancellation()
+		guard row.sourceURL == url, isCurrent(requests.context, for: url),
+			  let index = sources[row]?.apps.firstIndex(where: { $0.uuid == app.uuid }) else { throw CancellationError() }
+		if requests.primary.isAuthenticated { privateCatalogs.insert(row) }
+		let known = Set(sources[row]?.apps[index].versions?.compactMap(\.downloadURL) ?? [])
+		let new = result.versions.filter { version in version.downloadURL.map { !known.contains($0) } == true }
+		if !new.isEmpty { sources[row]?.apps[index].versions?.append(contentsOf: new) }
+		return (new, result.hasMore)
 	}
 
 	@MainActor
@@ -229,7 +261,7 @@ final class SourcesViewModel: ObservableObject {
 			let source: AltSource
 			let endpoint: URL
 			let requests: RepositoryRequests
-			var url: URL { requests.primary.request.url! }
+			var url: URL { GitHubSource(endpoint) == nil ? requests.primary.request.url! : endpoint }
 			var canUseCache: Bool { requests.primary.isCacheable }
 			var cachedAt: Date?
 		}
@@ -263,7 +295,7 @@ final class SourcesViewModel: ObservableObject {
 						guard let hit = SourceCache.data(for: url),
 							let repo = try? JSONDecoder().decode(ASRepository.self, from: hit.data)
 						else { return nil }
-						return (index, hit.date, repo)
+						return (index, hit.date, GitHubAppInfo.applyIcons(to: repo))
 					}
 				}
 				for await hit in group {
@@ -296,6 +328,7 @@ final class SourcesViewModel: ObservableObject {
 					let globalIndex = startIndex + offset
 					let url = item.url
 					let requests = item.requests
+					let endpoint = item.endpoint
 					let cacheURL = cacheEnabled && item.canUseCache ? url : nil
 
 					let deny: @MainActor (RepositoryRequests.Rejection) -> Void = { denial in
@@ -307,10 +340,10 @@ final class SourcesViewModel: ObservableObject {
 					}
 					group.addTask {
 						do {
-							let result = try await requests.fetch(ASRepository.self, onDenial: deny, onData: { data in
+							let result = try await requests.fetchCatalog(from: endpoint, onDenial: deny, onData: { data in
 								if let cacheURL { SourceCache.store(data, for: cacheURL) }
 							})
-							return (globalIndex, result.value, result.attempt, result.anonymousPath, nil)
+							return (globalIndex, GitHubAppInfo.applyIcons(to: result.value), result.attempt, result.anonymousPath, nil)
 						} catch {
 							Logger.misc.error("Source fetch failed for \(url.host ?? "", privacy: .public)")
 							return (globalIndex, nil, nil, nil, error as? RepositoryRequests.Failure)

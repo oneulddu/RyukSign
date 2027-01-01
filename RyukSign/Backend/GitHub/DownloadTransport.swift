@@ -60,7 +60,7 @@ struct DownloadTransport {
 						if cursor.primary.isAuthenticated { lookupPath = nil }
 						else { try willReleaseLookup(cursor) }
 					})
-				} catch let failure as RepositoryRequests.Failure where (failure.cause as? NBHTTPFailure)?.permitsAnonymousAttempt == true {
+				} catch let failure as RepositoryRequests.Failure where (failure.cause as? NBHTTPFailure)?.deniesAccess == true {
 					result = nil
 				}
 				let web = RepositoryPath.url(host: "github.com", components: parts)
@@ -85,7 +85,8 @@ struct DownloadTransport {
 		   let api = candidates.primary.request.url,
 		   try RepositoryPath.segments(api)[1...2].map({ $0.lowercased() }) == parts.prefix(2).map({ $0.lowercased() }) {
 			try RepositoryProvider.validateSource(browser)
-			candidates.fallbacks = [try RepositoryAttempt(browser, cacheable: false, authoritative: false)]
+			candidates.fallbacks.removeAll { !$0.isAuthenticated }
+			candidates.fallbacks.append(try RepositoryAttempt(browser, cacheable: false, authoritative: false))
 		}
 		if probe { protectResume() }
 		let direct = validatesRedirects && !completedLookup && resumedReleaseLookup == nil &&

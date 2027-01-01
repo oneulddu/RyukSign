@@ -11,15 +11,25 @@ struct FileActions: View {
 	let entry: StorageEntry
 	let model: FilesModel
 
+	private var _shareButton: some View {
+		Button(.localized("Share"), systemImage: "square.and.arrow.up") { model.share([entry]) }
+	}
+
 	var body: some View {
+		let canDuplicate = StorageManager.canHoldFiles(entry.url.deletingLastPathComponent())
+
 		Text(entry.name)
-		ControlGroup {
-			Button(.localized("Share"), systemImage: "square.and.arrow.up") { model.share([entry]) }
-			if !entry.isProtected {
-				Button(.localized("Rename"), systemImage: "pencil") { model.rename(entry) }
-			}
-			if StorageManager.canHoldFiles(entry.url.deletingLastPathComponent()) {
-				Button(.localized("Duplicate"), systemImage: "plus.square.on.square") { model.duplicate(entry) }
+		if entry.isProtected, !canDuplicate {
+			_shareButton
+		} else {
+			ControlGroup {
+				_shareButton
+				if !entry.isProtected {
+					Button(.localized("Rename"), systemImage: "pencil") { model.rename(entry) }
+				}
+				if canDuplicate {
+					Button(.localized("Duplicate"), systemImage: "plus.square.on.square") { model.duplicate(entry) }
+				}
 			}
 		}
 
@@ -39,6 +49,10 @@ struct FileActions: View {
 			}
 			if entry.isTweak {
 				Button(.localized("Add to Tweaks"), systemImage: TabEnum.tweaks.icon) { model.addToTweaks(entry) }
+				Button(.localized("File Info & Dependencies"), systemImage: "info.circle") { model.open(.info, entry) }
+			}
+			if entry.isAssetCatalog {
+				Button(.localized("Show Images"), systemImage: "photo.on.rectangle") { model.open(.assets, entry) }
 			}
 			if entry.isCertificatePart {
 				Button(.localized("Import Certificate"), systemImage: "checkmark.seal") { model.importCertificate(entry) }

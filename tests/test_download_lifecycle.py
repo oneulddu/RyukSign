@@ -29,7 +29,8 @@ last = delegates.index('\tfunc urlSession(_ session: URLSession, task: URLSessio
 callbacks = delegates[first:last]
 terminal = declaration(delegates, '\tfunc urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError')
 callbacks += terminal.replace('func urlSession(', 'func terminalCompletion(', 1)
-callbacks += "\n" + declaration(delegates, "func pauseForNetworkError(")
+callbacks += "\n" + "\n".join(declaration(delegates, signature) for signature in
+                              ("func handleFailure(", "private func retry(", "func pauseForNetworkError("))
 auto_sign = (root / 'RyukSign/Backend/Observable/AutoSignManager.swift').read_text().replace('import SwiftUI', '')
 batch_sign = production('RyukSign/Backend/Observable/BatchJobRunner.swift', ('SwiftUI',))
 fr = production('RyukSign/Utilities/FR.swift')
@@ -45,7 +46,7 @@ staging += '\n' + declaration(download_model, '\tfunc removeStagedFiles(')
 request_records = tempfile.TemporaryDirectory(prefix='ryuksign-download-requests-')
 record_directory = Path(request_records.name)
 
-payload = bytes(range(256)) * 256
+payload = b"PK" + (bytes(range(256)) * 256)[2:]
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         (record_directory / self.path.strip('/')).touch()
@@ -93,6 +94,12 @@ final class UNUserNotificationCenter {
 }
 final class AppDelegate { static var submissions=0; func submitContinuedProcessingTask() {Self.submissions+=1} }
 enum RyukSignAPI { static func applyAuthHeaders(to request: inout URLRequest) {}; static func isPremiumSource(_ url:URL)->Bool {false} }
+enum UserAgentSettings { static func value(forSource source:String?)->String? {nil} }
+enum GitHubAppInfo {static func learn(from app:AppInfoPresentable,download:Download) {}}
+enum GitHubSource {
+''' + declaration(production("RyukSign/Utilities/GitHub/GitHubSource.swift"), "static func isNightly(") + r'''
+ static let nightlyPath = "actions"
+}
 struct AppOrigin {let source:String; let appID:String?; let name:String?; let version:String?}
 struct AppInfoPresentable {
  let version: String
@@ -192,6 +199,7 @@ var uptime: TimeInterval = 0
 final class Download {
 ''' + progress.replace("ProcessInfo.processInfo.systemUptime", "uptime") + r'''
  var isPausedByUser = false
+ var note:String?, retries=0, bytesWhenLost:Int64=0, repositoryGeneration:UUID?
  let onlyArchiving = false
 ''' + eligibility + r'''
  var origin: AppOrigin?
@@ -269,7 +277,7 @@ final class DownloadManager:NSObject,URLSessionDownloadDelegate,@unchecked Senda
 }
 let base=CommandLine.arguments[1]
 let records=CommandLine.arguments[2]
-let expected=Data((0..<65536).map {UInt8($0 % 256)})
+let expected=Data("PK".utf8) + Data((2..<65536).map {UInt8($0 % 256)})
 var failures=0
 func write(_ manager:DownloadManager,_ task:URLSessionDownloadTask,_ bytes:Int64,_ total:Int64 = -1) {
  manager.urlSession(manager._foregroundSession,downloadTask:task,didWriteData:1,totalBytesWritten:bytes,totalBytesExpectedToWrite:total)
@@ -438,8 +446,18 @@ do {
               "Background import failure exposed metadata or had no notification")
  manager.isAppInBackground=false
 
+ let delayed = version("delayed","retry")
+ manager.terminalCompletion(manager._foregroundSession,task:delayed.task!,didCompleteWithError:URLError(.networkConnectionLost))
+ precondition(delayed.isPaused && delayed.note != nil)
+ let retry = delayed.preparation!
+ manager.cancelDownload(delayed)
+ var settled = false
+ Task { @MainActor in await retry.value; settled = true }
+ precondition(waitFor {settled} && !delayed.isActive && delayed.task == nil && !FileManager.default.fileExists(atPath:records+"/delayed"),
+              "cancelled download was revived by a lost-connection retry")
  for code in [URLError.cannotFindHost, .badServerResponse] {
   let failed=version("failed","listing")
+  if code == .cannotFindHost { failed.retries = 1 }
   manager.terminalCompletion(manager._foregroundSession,task:failed.task!,didCompleteWithError:URLError(code))
   let keptOwner=waitFor {manager.downloads.count == 1} && manager.getDownloadTask(by:first.task!) === first
   print("\(keptOwner ? "PASS":"FAIL") terminal \(code): sibling task remains registered")
@@ -491,6 +509,7 @@ try:
     with tempfile.TemporaryDirectory(prefix='ryuksign-download-start-') as directory:
         work = Path(directory)
         network = network_sources() + [production("NimbleKit/Sources/NimbleJSON/NBFetchService.swift"),
+             production("RyukSign/Backend/Observable/DownloadFailure.swift", ("NimbleJSON",)),
              production("RyukSign/Backend/GitHub/GitHubClient.swift", ("NimbleJSON",)),
              production("RyukSign/Backend/GitHub/DownloadTransport.swift", ("NimbleJSON",)),
              production("RyukSign/Backend/GitHub/DownloadResumeStore.swift").replace("FileManager.default","Foundation.FileManager.default")]

@@ -17,7 +17,24 @@ crash = utilities / "Crash"
 reporter = (crash / "CrashReporter.swift").read_text()
 reporter = reporter.replace("import UIKit", "").replace("import NimbleExtensions", "")
 reporter = reporter.replace("URL.applicationSupportDirectory", "URL(fileURLWithPath: CommandLine.arguments[1])")
-program = reporter + r'''
+shared = (root / "Backend/Storage/Storage+Shared.swift").read_text()
+zoom = (root.parent / "NimbleKit/Sources/NimbleExtensions/View/View+compatNavTransition.swift").read_text()
+program = reporter + '\n' + shared[shared.index("struct AnyApp:"):shared.index("protocol AppInfoPresentable")] + r'''
+protocol AppInfoPresentable { var uuid: String? { get } }
+final class App: AppInfoPresentable { var uuid: String? = "signed" }
+class UIViewController: NSObject {
+    var presentedViewController: UIViewController?
+    weak var presentingViewController: UIViewController?
+    var preferredTransition: NSObject?
+    var viewIfLoaded: View?
+    struct View { var superview: NSObject? }
+    var animated: Bool?
+    @objc dynamic func dismiss(animated: Bool, completion: (() -> Void)?) {
+        self.animated = animated
+        completion?()
+    }
+}
+''' + zoom[zoom.index("extension UIViewController {"):] + r'''
 extension String { static func localized(_ value: String) -> String { value } }
 extension Bundle { var version: String { "fixture" }; var exec: String { "test" } }
 enum UIDevice { static let current = Device(); struct Device { let systemName = "fixture", systemVersion = "1" } }
@@ -60,6 +77,30 @@ func readInfo(_ movedAppPath: URL) throws -> NSMutableDictionary {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
             precondition(items.first { $0.name == "body" }?.value?.contains("failed & stopped") == true)
         default:
+            let base = App()
+            let item = AnyApp(base: base)
+            base.uuid = nil
+            precondition(item.id == "signed")
+            let anonymous = AnyApp(base: base, archive: true)
+            precondition(anonymous.id == anonymous.id && anonymous.archive)
+            _ = UIViewController.installZoomDismissGuard
+            let presenter = UIViewController(), closing = UIViewController()
+            presenter.presentedViewController = closing
+            closing.presentingViewController = presenter
+            closing.preferredTransition = NSObject()
+            var completed = false
+            presenter.dismiss(animated: true) { completed = true }
+            precondition(presenter.animated == false && completed)
+            closing.viewIfLoaded = .init(superview: nil)
+            closing.dismiss(animated: true, completion: nil)
+            precondition(closing.animated == false)
+            closing.viewIfLoaded = .init(superview: NSObject())
+            closing.dismiss(animated: true, completion: nil)
+            precondition(closing.animated == true)
+            closing.preferredTransition = nil
+            closing.viewIfLoaded = nil
+            closing.dismiss(animated: true, completion: nil)
+            precondition(closing.animated == true)
             CrashReporter.install()
             precondition(CrashReporter.takeLastReport() == nil)
             let file = root.appendingPathComponent("Info.plist")

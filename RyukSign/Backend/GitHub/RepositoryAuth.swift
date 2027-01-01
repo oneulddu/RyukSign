@@ -3,6 +3,23 @@ import Security
 import OSLog
 import NimbleJSON
 
+struct GitHubToken: Codable, Identifiable, Hashable {
+	var id = UUID()
+	var name: String
+	let value: String
+}
+
+struct GitHubCredentials: Codable {
+	var tokens: [GitHubToken] = []
+	var sources: [String: UUID] = [:]
+
+	func candidates(for source: String?) -> [String] {
+		guard let source else { return tokens.prefix(1).map(\.value) }
+		let selected = sources[source]
+		return (tokens.filter { $0.id == selected } + tokens.filter { $0.id != selected }).map(\.value)
+	}
+}
+
 enum RepositoryProvider: String, CaseIterable {
 	case github = "GitHub", gitlab = "GitLab"
 
@@ -16,21 +33,55 @@ enum RepositoryProvider: String, CaseIterable {
 		 kSecAttrAccount as String: "token"]
 	}
 
-	var token: String? {
+	private func readData() throws -> Data? {
 		var query = keychainQuery
 		query[kSecReturnData as String] = true
 		var item: CFTypeRef?
-		guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
+		let status = SecItemCopyMatching(query as CFDictionary, &item)
+		if status == errSecItemNotFound { return nil }
+		guard status == errSecSuccess, let data = item as? Data else { throw RepositoryError.keychain(status) }
+		return data
+	}
+
+	static func gitHubCredentials() throws -> GitHubCredentials {
+		guard let data = try github.readData() else { return GitHubCredentials() }
+		// Legacy tokens were printable ASCII. Upgrade the same item atomically on the first edit.
+		if data.first == 0 { return try JSONDecoder().decode(GitHubCredentials.self, from: data.dropFirst()) }
+		let value = String(decoding: data, as: UTF8.self)
+		try validateToken(value)
+		let legacy = GitHubToken(id: UUID(uuidString: "00000000-0000-0000-0000-000000000000")!, name: github.rawValue, value: value)
+		return GitHubCredentials(tokens: [legacy])
+	}
+
+	@MainActor static func editGitHub(_ edit: (inout GitHubCredentials) throws -> Void) throws {
+		var credentials = try gitHubCredentials()
+		try edit(&credentials)
+		for token in credentials.tokens { try validateToken(token.value) }
+		let data = credentials.tokens.isEmpty ? nil : try Data([0]) + JSONEncoder().encode(credentials)
+		try github.write(data)
+	}
+
+	var token: String? {
+		if self == .github { return try? Self.gitHubCredentials().tokens.first?.value }
+		guard let data = try? readData() else { return nil }
 		return String(data: data, encoding: .utf8)
 	}
 
+	static func validateToken(_ token: String) throws {
+		if token.isEmpty || !token.utf8.allSatisfy({ (33...126).contains($0) }) { throw RepositoryError.invalidToken }
+	}
+
 	@MainActor func setToken(_ token: String?) throws {
-		if let token, token.isEmpty || !token.utf8.allSatisfy({ (33...126).contains($0) }) { throw RepositoryError.invalidToken }
+		if let token { try Self.validateToken(token) }
+		try write(token.map { Data($0.utf8) })
+	}
+
+	@MainActor private func write(_ data: Data?) throws {
 		try CredentialEpoch.advance()
 		let query = keychainQuery
 		var status: OSStatus
-		if let token {
-			let attributes: [String: Any] = [kSecValueData as String: Data(token.utf8),
+		if let data {
+			let attributes: [String: Any] = [kSecValueData as String: data,
 				kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
 			status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
 			if status == errSecItemNotFound {
@@ -51,7 +102,7 @@ enum RepositoryProvider: String, CaseIterable {
 		return nil
 	}
 
-	static func request(_ url: URL, read: (Self) -> String? = { $0.token }) throws -> URLRequest {
+	static func request(_ url: URL, read: ((Self) -> String?)? = nil) throws -> URLRequest {
 		try requests(for: url, read: read).primary.request
 	}
 
@@ -59,7 +110,7 @@ enum RepositoryProvider: String, CaseIterable {
 		if SourceURLPolicy.unsafe(url) { throw RepositoryError.embeddedCredentials }
 	}
 
-	static func requests(for url: URL, read: (Self) -> String? = { $0.token }) throws -> RepositoryRequests {
+	static func requests(for url: URL, read: ((Self) -> String?)? = nil) throws -> RepositoryRequests {
 		var target = url
 		var anonymous: URL
 		var rawWithToken = false
@@ -72,10 +123,22 @@ enum RepositoryProvider: String, CaseIterable {
 				provider = .github
 			}
 		}
-		guard let provider, let token = read(provider) else {
+		guard let provider else {
 			return try RepositoryRequests(primary: RepositoryAttempt(target), generation: revision)
 		}
 		var parts = try RepositoryPath.segments(target)
+		let tokens: [String]
+		if let read {
+			tokens = [read(provider)].compactMap { $0 }
+		} else if provider == .github {
+			let path = AuthRedirectPolicy.isHTTPS(target, host: "raw.githubusercontent.com") ? parts[...] :
+				(parts.first == "repos" ? parts.dropFirst() : [])
+			let source = path.count >= 2 ? "github.com/" + path.prefix(2).joined(separator: "/").lowercased() : nil
+			tokens = try gitHubCredentials().candidates(for: source)
+		} else {
+			tokens = [provider.token].compactMap { $0 }
+		}
+		guard !tokens.isEmpty else { return try RepositoryRequests(primary: RepositoryAttempt(target), generation: revision) }
 		anonymous = target
 		if AuthRedirectPolicy.isHTTPS(target, host: "raw.githubusercontent.com") {
 			guard parts.count >= 4 else { throw RepositoryError.invalidURL }
@@ -91,7 +154,10 @@ enum RepositoryProvider: String, CaseIterable {
 			target = GitLabAuth.apiURL(for: target, parts: parts)
 		}
 		let access = RepositoryAttempt.Access.provider(provider, revision)
-		let headers = [provider == .github ? "Authorization" : "PRIVATE-TOKEN": provider == .github ? "Bearer " + token : token]
+		func authorized(_ endpoint: URL, token: String) throws -> RepositoryAttempt {
+			let headers = [provider == .github ? "Authorization" : "PRIVATE-TOKEN": provider == .github ? "Bearer " + token : token]
+			return try RepositoryAttempt(endpoint, access: access, headers: headers, cacheable: false, authoritative: !rawWithToken || endpoint == anonymous)
+		}
 		if var components = URLComponents(url: anonymous, resolvingAgainstBaseURL: false), let items = components.queryItems,
 		   items.contains(where: { SourceURLPolicy.credentialParameters.contains($0.name.lowercased()) }) {
 			let retained = items.filter { !SourceURLPolicy.credentialParameters.contains($0.name.lowercased()) }
@@ -99,11 +165,12 @@ enum RepositoryProvider: String, CaseIterable {
 			guard let clean = components.url else { throw RepositoryError.invalidURL }
 			anonymous = clean
 		}
-		var fallbacks = [try RepositoryAttempt(anonymous, cacheable: false)]
+		var fallbacks = try tokens.dropFirst().map { try authorized(target, token: $0) }
+		fallbacks.append(try RepositoryAttempt(anonymous, cacheable: false))
 		if rawWithToken {
-			fallbacks.append(try RepositoryAttempt(anonymous, access: access, headers: headers, cacheable: false))
+			fallbacks += try tokens.map { try authorized(anonymous, token: $0) }
 		}
-		return try RepositoryRequests(primary: RepositoryAttempt(target, access: access, headers: headers, cacheable: false, authoritative: !rawWithToken),
+		return try RepositoryRequests(primary: authorized(target, token: tokens[0]),
 									  fallbacks: fallbacks, generation: revision)
 	}
 }
@@ -191,7 +258,7 @@ struct RepositoryRequests {
 		while true {
 			try Task.checkCancellation()
 			let attempt = cursor.primary
-			if case let .provider(_, revision) = attempt.access, revision != RepositoryProvider.generation {
+			if generation != RepositoryProvider.generation {
 				throw URLError(.userCancelledAuthentication)
 			}
 			if let kind = attempt.premiumAttempt, !kind.retains(attempt.request.url!, attempt.request.url!) {
@@ -199,7 +266,11 @@ struct RepositoryRequests {
 			}
 			try willAttempt(cursor)
 			let remaining = cursor.fallbacks.first.map { Self(primary: $0, fallbacks: Array(cursor.fallbacks.dropFirst()), generation: generation) }
-			do { return (try await send(attempt), attempt, remaining) }
+			do {
+				let result = try await send(attempt)
+				guard generation == RepositoryProvider.generation else { throw URLError(.userCancelledAuthentication) }
+				return (result, attempt, remaining)
+			}
 			catch {
 				let failure = error as? NBHTTPFailure
 				if let failure {
@@ -207,13 +278,13 @@ struct RepositoryRequests {
 					rejections.append(result)
 					if failure.deniesAccess { await onDenial?(result) }
 				}
-				guard failure?.permitsAnonymousAttempt == true, let remaining else { throw Failure(cause: error, rejections: rejections) }
+				guard failure?.deniesAccess == true, let remaining else { throw Failure(cause: error, rejections: rejections) }
 				cursor = remaining
 			}
 		}
 	}
 
-	func fetch<T: Decodable>(_ type: T.Type, willAttempt: (Self) throws -> Void = { _ in }, onDenial: ((Rejection) async -> Void)? = nil, onData: ((Data) -> Void)? = nil) async throws -> (value: T, attempt: RepositoryAttempt, finalURL: URL?, anonymousPath: [URL]?) {
+	func fetch<T: Decodable>(_ type: T.Type, decoder: JSONDecoder = JSONDecoder(), willAttempt: (Self) throws -> Void = { _ in }, onDenial: ((Rejection) async -> Void)? = nil, onData: ((Data) -> Void)? = nil, onResponse: ((HTTPURLResponse) -> Void)? = nil) async throws -> (value: T, attempt: RepositoryAttempt, finalURL: URL?, anonymousPath: [URL]?) {
 		var observedPath: [URL]? = []
 		func read(_ attempt: RepositoryAttempt) async throws -> (T, URL?, [URL]?) {
 			var request = attempt.request
@@ -241,11 +312,12 @@ struct RepositoryRequests {
 			}
 			if let kind = attempt.premiumAttempt, !kind.retains(request.url!, request.url!) { throw URLError(.userCancelledAuthentication) }
 			let value: T
-			do { value = try JSONDecoder().decode(T.self, from: bytes) }
+			do { value = try decoder.decode(T.self, from: bytes) }
 			catch {
 				Self.log.error("Catalog PARSE FAIL \(request.url?.host ?? "", privacy: .public)")
 				throw error
 			}
+			onResponse?(http)
 			let path = trace.anonymousPath(endingAt: http.url)
 			if path?.allSatisfy({ $0 == request.url }) == true { onData?(bytes) }
 			return (value, http.url, path)
@@ -266,6 +338,7 @@ final class CatalogRedirectTrace: NSObject, URLSessionTaskDelegate, @unchecked S
 	private var premium: PremiumAuthority.AttemptKind?
 	private var refused = false
 	private var redirected = false
+	private var authorization: String?
 	var refusedRedirect: Bool { lock.withLock { refused } }
 	var sawRedirect: Bool { lock.withLock { redirected } }
 	private let follow: Bool
@@ -273,6 +346,7 @@ final class CatalogRedirectTrace: NSObject, URLSessionTaskDelegate, @unchecked S
 	init(_ attempt: RepositoryAttempt, prefix: [URL]? = [], follow: Bool = true) {
 		self.follow = follow
 		premium = attempt.premiumAttempt
+		authorization = attempt.request.value(forHTTPHeaderField: "Authorization")
 		if !attempt.isAuthenticated, let prefix, let url = Self.clean(attempt.request) { hops = prefix + [url] }
 	}
 	private static func clean(_ request: URLRequest) -> URL? {
@@ -292,7 +366,10 @@ final class CatalogRedirectTrace: NSObject, URLSessionTaskDelegate, @unchecked S
 		let next = lock.withLock {
 			redirected = true
 			if Self.clean(request) == nil { hops = nil }
-			let safe = AuthRedirectPolicy.redirected(from: response.url, to: request, shouldRetainPremiumHeader: { self.premium?.retains($0, $1) == true })
+			var proposed = request
+			if let authorization { proposed.setValue(authorization, forHTTPHeaderField: "Authorization") }
+			let safe = AuthRedirectPolicy.redirected(from: response.url, to: proposed, shouldRetainPremiumHeader: { self.premium?.retains($0, $1) == true })
+			authorization = safe?.value(forHTTPHeaderField: "Authorization")
 			if safe == nil { refused = true }
 			if safe?.value(forHTTPHeaderField: "ryukSignUUID") == nil { premium = nil }
 			return safe

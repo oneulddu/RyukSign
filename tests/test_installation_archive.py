@@ -118,7 +118,7 @@ enum InstallService {
 enum InstallConnection {
     case direct
     static let current = Self.direct
-    static func connectDirectly() async throws {}
+    static func connect() async throws -> Bool { true }
 }
 enum LoopbackVPN {
     static let usesServerOnMobileData = false, shouldAutoConnect = false

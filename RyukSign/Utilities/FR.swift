@@ -239,18 +239,16 @@ enum FR {
 
 		do {
 			let input = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-			if allowGitHubRepository, let repository = try? GitHubRepository(input) {
-				try GitHubSources.shared.add(repository)
-				finish(.success(repository.id))
-				return
-			}
-			guard let url = URL(string: input), url.scheme != nil else { throw RepositoryError.invalidURL }
+			if let original = URL(string: input) { try RepositoryProvider.validateSource(original) }
+			let gitHub = GitHubSource(text: input)
+			guard allowGitHubRepository || gitHub == nil,
+				  let url = gitHub?.url ?? URL(string: input), url.scheme != nil else { throw RepositoryError.invalidURL }
 			var requests = try SourcesViewModel.sourceRequests(url)
 			let userAgent = UserAgentSettings.validated(userAgent)
 			if let agent = userAgent ?? UserAgentSettings.value(forSource: nil) { requests.setUserAgent(agent) }
 			Task {
 				do {
-					let repository = try await requests.fetch(ASRepository.self).value
+					let repository = try await requests.fetchCatalog(from: url).value
 					guard SourcesViewModel.shared.isCurrent(requests.context, for: url) else {
 						throw URLError(.userCancelledAuthentication)
 					}
@@ -263,6 +261,11 @@ enum FR {
 							finish(.success(repository.name ?? url.absoluteString))
 						}
 					}
+				} catch let failure as RepositoryRequests.Failure where gitHub != nil {
+					if let http = failure.cause as? NBHTTPFailure {
+						let issue: GitHubSource.Failure = http.rateLimited ? .rateLimited : http.status == 404 ? .notFound : .other(http.status)
+						finish(.failure(issue))
+					} else { finish(.failure(failure)) }
 				} catch {
 					finish(.failure(error))
 				}
@@ -337,10 +340,11 @@ enum FR {
 	static func fetchRepositories(from urls: [URL]) async -> [CatalogFetch] {
 		return await withTaskGroup(of: CatalogFetch?.self) { group in
 			for url in urls {
-				guard let requests = try? SourcesViewModel.sourceRequests(url) else { continue }
+				guard var requests = try? SourcesViewModel.sourceRequests(url) else { continue }
+				if let agent = UserAgentSettings.value(forSource: nil) { requests.setUserAgent(agent) }
 				group.addTask {
 					do {
-						let repo = try await requests.fetch(ASRepository.self).value
+						let repo = try await requests.fetchCatalog(from: url).value
 						return CatalogFetch(url: url, data: repo, context: requests.context)
 					} catch {
 						Logger.misc.error("Failed to fetch catalog from \(url.host ?? "", privacy: .public)")

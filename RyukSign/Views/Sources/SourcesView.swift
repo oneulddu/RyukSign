@@ -617,10 +617,8 @@ struct SourcesView: View {
 				Button(.localized("New Group"), systemImage: "rectangle.stack.badge.plus") {
 					_groupEditor = GroupEditor()
 				}
-				if !_collections.hiddenApps.isEmpty {
-					Button(.localized("Hidden Apps"), systemImage: "eye.slash") {
-						_isShowingHiddenApps = true
-					}
+				Button(.localized("Hidden Apps"), systemImage: "eye.slash") {
+					_isShowingHiddenApps = true
 				}
 			}
 		} label: {
@@ -638,7 +636,6 @@ struct SourcesView: View {
 	}
 
 	private func toggleSelection(for source: AltSource) {
-		// Don't allow selecting premium sources
 		if let url = source.sourceURL, RyukSignAPI.isPremiumSource(url) { return }
 		if _selectedSources.contains(source) {
 			_selectedSources.remove(source)

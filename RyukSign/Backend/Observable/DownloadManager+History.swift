@@ -24,7 +24,8 @@ extension DownloadManager {
 		record.error = error?.localizedDescription
 		record.libraryUUID = app?.uuid
 		recent = [record] + recent.prefix(Self.recentLimit - 1)
-		DownloadHistory.shared.add(record, icon: app.flatMap(Storage.shared.getAppDirectory(for:)))
+		let github = download.origin?.appID?.hasPrefix("github.com/") == true
+		DownloadHistory.shared.add(record, icon: github ? nil : app.flatMap(Storage.shared.getAppDirectory(for:)))
 	}
 
 	/// Kept on disk, so downloads that were cut off show up as interrupted next time
@@ -56,7 +57,7 @@ extension DownloadManager {
 		if record.onlyArchiving {
 			startArchive(from: record.url, id: record.downloadID, appName: record.fileName)
 		} else {
-			let download = startDownload(from: record.url, id: record.downloadID, appName: record.fileName, appDescription: record.appDescription, origin: record.origin, expectation: record.expectation)
+			let download = startDownload(from: record.url, id: record.downloadID, appName: record.fileName, appDescription: record.appDescription, privateSource: record.origin?.source != nil, origin: record.origin, expectation: record.expectation)
 			download.action = record.action
 			download.iconURL = record.iconURL
 		}

@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from test_source_updates import ROOT, SUPPORT, STUBS, declaration, production, repository, github_repository_parser
+from test_source_updates import ROOT, SUPPORT, STUBS, declaration, production, repository, github_repository_parser, ranking, update_dependencies
 
 
 def sources(exercises=None):
@@ -39,7 +39,8 @@ def sources(exercises=None):
     parser = parser.replace(declaration(parser, "enum AuthRedirectPolicy"), production("NimbleKit/Sources/NimbleJSON/AuthRedirectPolicy.swift"))
     parser = parser.replace(declaration(parser, "enum RepositoryError:"), declaration(auth, "enum RepositoryError:"))
     reset = declaration(production("RyukSign/Views/Settings/Reset/ResetView.swift"), "static func resetUserDefaults()").replace("Bundle.main.bundleIdentifier!", "Fixture.defaultsName")
-    set_token = declaration(auth, "@MainActor func setToken(")
+    set_token = "\n".join(declaration(auth, name) for name in
+                          ("static func validateToken(", "@MainActor func setToken(", "@MainActor private func write("))
     for call in ["SecItemUpdate", "SecItemAdd", "SecItemDelete"]:
         set_token = set_token.replace(call + "(", "CrashKeychain." + call + "(")
     return "\n".join([
@@ -61,7 +62,9 @@ def sources(exercises=None):
         declaration(checker, "var updateCount:"),
         "var _task: Task<Void,Never>?, _byLibraryUUID = [String:Int](), _githubByUUID = [String:Int](), libraryKeys = Set<String>(); let _trigger = PassthroughSubject<Void,Never>()",
         declaration(checker,"static func persistedPins("), declaration(checker,"func reloadPreferences("),
-        checker[checker.index("struct SourceSnapshot:"):], catalog, envelope, controller, consent[:consent.index("struct PublicationToggle")],
+        ranking(checker), update_dependencies(), "extension PremiumAuthority { static var hasOrigins:Bool { false } }",
+        "extension String { static func localized(_ key: String, arguments: CVarArg...) -> String { key } }",
+        catalog, envelope, controller, consent[:consent.index("struct PublicationToggle")],
         production("RyukSign/Utilities/LocalIntent.swift"), "struct CrashReport: Equatable {}", declaration(nav, "@MainActor final class LocalNavigation"),
         delegates[delegates.index("extension DownloadManager: UNUserNotificationCenterDelegate"):],
         declaration(onboarding, "enum OnboardingState:"), declaration(onboarding, "@MainActor final class OnDeviceTrust:"),

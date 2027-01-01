@@ -66,6 +66,8 @@ struct TweakInjectConfig: Codable, Equatable {
 	var injectPath: Options.InjectPath?
 	var injectFolder: Options.InjectFolder?
 	var targeting: ExtensionTargeting
+	var frameworks: [String] = []
+	var skipsMainApp = false
 
 	static let `default` = TweakInjectConfig(
 		useCustom: false,
@@ -77,6 +79,25 @@ struct TweakInjectConfig: Codable, Equatable {
 	// Pickers show these when unset, so resolution must match.
 	static let defaultPath: Options.InjectPath = .executable_path
 	static let defaultFolder: Options.InjectFolder = .frameworks
+
+	var hasOtherTargets: Bool { targeting != .mainOnly && targeting != .selected([]) || !frameworks.isEmpty }
+	/// Something always has to load it
+	var loadsInMainApp: Bool { !skipsMainApp || !hasOtherTargets }
+
+	var targetSummary: String {
+		func names(_ items: [String], _ count: String) -> String? {
+			items.count > 1 ? .localized(count, arguments: items.count) : items.first.map { ($0 as NSString).deletingPathExtension }
+		}
+
+		var parts: [String?] = [loadsInMainApp ? .localized("Main App") : nil]
+		switch targeting {
+		case .mainOnly: break
+		case .all: parts.append(.localized("All Extensions"))
+		case .selected(let extensions): parts.append(names(extensions, "%lld Extensions"))
+		}
+		parts.append(names(frameworks, "%lld Frameworks"))
+		return parts.compactMap { $0 }.joined(separator: " + ")
+	}
 
 	var customPath: Options.InjectPath { injectPath ?? Self.defaultPath }
 	var customFolder: Options.InjectFolder { injectFolder ?? Self.defaultFolder }
@@ -321,6 +342,18 @@ struct TweakInjectionSpec: Codable, Equatable, Identifiable {
 		self.files = files
 	}
 
+	init(pickedFile url: URL, injectIntoExtensions: Bool) {
+		var config = TweakInjectConfig.default
+		if injectIntoExtensions { config.targeting = .all }
+		let file = TweakInjectionFile(
+			fileURL: url,
+			fileName: url.lastPathComponent,
+			fileType: TweakFileType(fileExtension: url.pathExtension),
+			config: config
+		)
+		self.init(displayName: file.fileName, isManaged: false, files: [file])
+	}
+
 	// Old values had a single file, they still have to decode
 	enum CodingKeys: String, CodingKey {
 		case id, displayName, enabled, isManaged, files
@@ -383,6 +416,8 @@ extension TweakInjectConfig {
 		injectPath = try c.decodeIfPresent(Options.InjectPath.self, forKey: .injectPath)
 		injectFolder = try c.decodeIfPresent(Options.InjectFolder.self, forKey: .injectFolder)
 		targeting = try c.decodeIfPresent(ExtensionTargeting.self, forKey: .targeting) ?? .mainOnly
+		frameworks = try c.decodeIfPresent([String].self, forKey: .frameworks) ?? []
+		skipsMainApp = try c.decodeIfPresent(Bool.self, forKey: .skipsMainApp) ?? false
 	}
 }
 

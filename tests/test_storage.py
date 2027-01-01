@@ -268,7 +268,13 @@ program += (root / "RyukSign/Utilities/Trash.swift").read_text().replace("URL.ap
 program += "\nenum RyukSignAPI {\n" + declaration((root / "RyukSign/Utilities/RyukSignAPI.swift").read_text(), "static func isPremiumSource(") + "\n}\n"
 backup = (root/'RyukSign/Backend/Observable/BackupManager.swift').read_text()
 program += '\n' + github_repository_parser()
-program += '\n' + source('SourceClassification.swift') + '\nenum BackupPolicy {\n' + declaration(backup,'static func exportableSources(') + '\n}\n'
+program += '\n' + source('SourceClassification.swift') + '''
+struct SourcesViewModel {
+    static let shared = Self()
+    let anonymousEndpoints = Set<URL>()
+}
+enum BackupPolicy {
+''' + declaration(backup,'static func exportableSources(') + '\n' + declaration(backup,'private static func backupClassification(') + '\n}\n'
 program += 'enum ResetCheck {\n' + declaration((root/'RyukSign/Views/Settings/Reset/ResetView.swift').read_text(),'static func resetSources(') + '\n}\n'
 program += (root/'tests/premium_storage_checks.swift').read_text()
 with tempfile.TemporaryDirectory(prefix="ryuksign-storage-test-") as directory:

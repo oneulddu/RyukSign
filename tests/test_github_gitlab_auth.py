@@ -4,7 +4,7 @@ Only OS boundaries (URL loading, Keychain and the iOS-only storage/UI types) are
 substituted. No developer Keychain, provider account or external network is used.
 """
 from pathlib import Path
-from test_source_updates import declaration, production, repository, STUBS
+from test_source_updates import declaration, production, repository, STUBS, update_dependencies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 import subprocess
@@ -16,6 +16,23 @@ KIT = ROOT / "NimbleKit/Sources/NimbleJSON"
 APP = ROOT / "RyukSign/Backend/GitHub"
 download_model = production("RyukSign/Backend/Observable/Download.swift")
 
+def github_catalog(include_learning=False):
+    source = production("RyukSign/Utilities/GitHub/GitHubSource.swift")
+    dependencies = update_dependencies()
+    if include_learning:
+        info = production("RyukSign/Utilities/GitHub/GitHubAppInfo.swift", ("AltSourceKit",))
+        info = info.replace("URL.applicationSupportDirectory", "URL(fileURLWithPath:CommandLine.arguments[1])")
+        info = info.replace("URL.cachesDirectory", 'URL(fileURLWithPath:CommandLine.arguments[1]).appendingPathComponent("Caches")')
+        dependencies = dependencies.replace(declaration(dependencies, "enum GitHubAppInfo {"), info)
+    return "\n".join([
+        dependencies,
+        source[source.index("// MARK: - Responses"):source.index("extension ASRepository.App {")],
+        production("RyukSign/Utilities/GitHub/GitHubBuild.swift"),
+        "" if include_learning else "extension GitHubAppInfo { static func applyIcons(to repo:ASRepository)->ASRepository {repo} }",
+        "enum MarkdownView { static func plainText(_ text:String)->String {text} }",
+        "enum FileLogger { static func error(_ text:String,category:String) {} }",
+    ])
+
 BOUNDARIES = r'''
 import Combine
 import Foundation
@@ -26,6 +43,7 @@ extension String {
  static func localized(_ value: String, arguments: CVarArg...) -> String { String(format: value, arguments: arguments) }
 }
 enum Keychain {
+ static var failUpdate = false
  static var items: [String: [String: Any]] = [:]
  static func key(_ query: CFDictionary) -> String {
   let q = query as NSDictionary
@@ -34,6 +52,7 @@ enum Keychain {
   return q[kSecAttrService] as! String
  }
  static func SecItemUpdate(_ q: CFDictionary, _ values: CFDictionary) -> OSStatus {
+  if failUpdate { return errSecInteractionNotAllowed }
   guard items[key(q)] != nil else { return errSecItemNotFound }
   items[key(q)]!.merge(values as! [String: Any]) { _, new in new }; return errSecSuccess
  }
@@ -91,7 +110,7 @@ final class Wire: URLProtocol {
   } else if let denied = Self.denied[url] ?? (authorized ? Self.deniedWhenAuthorized[url] : nil) {
    status = denied; body = ""; headers = [:]
   } else if url.path.hasSuffix("/releases") {
-   status = 200; body = #"[{"id":5,"tag_name":"v2","draft":false,"prerelease":false,"assets":[{"id":9,"name":"App.ipa","browser_download_url":"https://github.com/owner/app/releases/download/v2/App.ipa"}]}]"#; headers = [:]
+   status = 200; body = #"[{"id":5,"tag_name":"v2","draft":false,"prerelease":false,"assets":[{"id":9,"name":"App.ipa","size":500,"updated_at":"2026-07-25T12:00:00Z","url":"https://api.github.com/repos/owner/app/releases/assets/9","browser_download_url":"https://github.com/owner/app/releases/download/v2/App.ipa"}]}]"#; headers = [:]
   } else if url == Self.privateRaw {
    status = authorized ? 200 : 404; body = #"{"apps":[{"iconURL":"https://icons.example/app"}],"name":"private branch"}"#; headers = [:]
   } else if url.host == "api.github.com" && url.path.contains("/contents/") && request.value(forHTTPHeaderField:"Accept") != "application/vnd.github.raw+json" {
@@ -125,16 +144,18 @@ enum RyukSignAPI {
  static func applyAuthHeaders(to request: inout URLRequest) { request.setValue("premium-test", forHTTPHeaderField:"ryukSignUUID") }
 }
 final class AltSource: NSObject {
- let sourceURL: URL?; let name: String? = nil; let identifier: String? = "fixture"
- init(_ url: URL) { sourceURL = url }
+ let sourceURL: URL?; let name: String? = nil; let identifier: String?; let iconURL: URL? = nil
+ init(_ url: URL) { sourceURL = url; identifier = GitHubSource(url)?.id ?? "fixture" }
 }
 typealias FetchedResults<T> = ContiguousArray<T>
 final class Storage: ObservableObject {
  static let shared = Storage(); var rows = [AltSource](); func getSources() -> [AltSource] { rows }
  @Published var isReady = true
  let context = Context()
+ func getAllApps()->[AppInfoPresentable] {context.imported as [Row] + context.signed as [Row]}
  func requireReady() throws {}
  func app(withUuid uuid:String)->AppInfoPresentable? {context.imported.first { $0.uuid == uuid }}
+ func getAppDirectory(for app:AppInfoPresentable)->URL? {URL(fileURLWithPath:CommandLine.arguments[1])}
  var saved: [String: (URL, ASRepository)] = [:]
  func activateSources(_ repos:[URL:ASRepository],catalogs:[URL],generation:UInt64,operationToken:UUID) throws {
   try saveFixture(.activate(catalogs,generation:generation,operationToken:operationToken),witnesses:Set(catalogs.compactMap {PremiumOrigin($0)?.key}))
@@ -167,7 +188,19 @@ final class NetworkLog {
  func error(_ message: String) { lock.withLock { log.append(message) } }
  func debug(_ message: String) { lock.withLock { log.append(message) } }
 }
-struct PublicAcquisition: Equatable {}
+struct PublicAcquisition: Equatable {
+ func completed(with path:[URL]?)->Self? {path == nil ? nil : self}
+}
+struct RecordIcons {
+ let directory:URL, queue:DispatchQueue
+ func url(for key:String)->URL {directory.appendingPathComponent(key + ".png")}
+ func save(from bundle:URL,for key:String,then update:()->Void) {
+  try! FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+  try! Data("icon".utf8).write(to:url(for:key))
+  update()
+ }
+ func removeAll() {try? FileManager.default.removeItem(at:directory)}
+}
 struct PublicCatalog {
  static func committed() throws -> Self { Self() }
  func publicPath(_ path:[URL]) -> Bool { path.allSatisfy { $0.scheme == "https" && $0.host != "denied.example" && $0.query == nil && $0.fragment == nil && !SourceURLPolicy.unsafe($0) } }
@@ -180,6 +213,7 @@ final class Download {
 ''' + download_model[download_model.index("private var pendingProgress:"):download_model.index("/// Owned by this Download instance")] + r'''
  var iconURL:URL?
  var isPausedByUser = false, canPause = true
+ var note:String?, retries=0, bytesWhenLost:Int64=0, repositoryGeneration:UUID?
  var acquisition:PublicAcquisition?
  var assetTrace:CatalogRedirectTrace?, completedAssetPath:[URL]?
  let lifecycle = NSRecursiveLock(), resumeID = UUID()
@@ -261,6 +295,76 @@ CHECKS = r'''
    check(Keychain.items[name]?[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String, "device-only Keychain accessibility")
   }
   func url(_ text: String) -> URL { URL(string: text)! }
+  let before = try RepositoryProvider.gitHubCredentials()
+  let second = GitHubToken(name:"other",value:"gh-other")
+  Keychain.failUpdate = true
+  do { try RepositoryProvider.editGitHub { $0.tokens.append(second) }; check(false,"failed upgrade acknowledged") }
+  catch RepositoryError.keychain(errSecInteractionNotAllowed) {}
+  Keychain.failUpdate = false
+  check(try RepositoryProvider.gitHubCredentials().tokens == before.tokens && gh.token == "gh-test","failed migration preserves legacy item")
+  try RepositoryProvider.editGitHub { $0.tokens.append(second) }
+  let previousGeneration = RepositoryProvider.generation, previousEpoch = try CredentialEpoch.read()
+  try RepositoryProvider.editGitHub { $0.sources["github.com/owner/app"] = second.id }
+  check(try RepositoryProvider.gitHubCredentials().tokens == before.tokens + [second] && gh.token == "gh-test" &&
+        RepositoryProvider.generation != previousGeneration && (try CredentialEpoch.read()) > previousEpoch,"atomic migration and assignment epoch")
+  let chosenURL = url("https://api.github.com/repos/Owner/App/releases")
+  let chosen = try RepositoryProvider.requests(for:chosenURL)
+  let unrelated = try RepositoryProvider.request(url("https://api.github.com/repos/owner/else"))
+  check(chosen.primary.request.value(forHTTPHeaderField:"Authorization") == "Bearer gh-other" &&
+        unrelated.value(forHTTPHeaderField:"Authorization") == "Bearer gh-test","repository choice and default")
+  let renamed = url("https://api.github.com/repositories/123/releases")
+  let redirected = CatalogRedirectTrace(chosen.primary)
+  let probeTask = URLSession.shared.dataTask(with:chosen.primary.request)
+  for (from,to,credential) in [(chosenURL,renamed,"Bearer gh-other"),(renamed,url("https://cdn.example/next"),nil)] as [(URL,URL,String?)] {
+   redirected.urlSession(URLSession.shared,task:probeTask,willPerformHTTPRedirection:HTTPURLResponse(url:from,statusCode:301,httpVersion:nil,headerFields:nil)!,
+                         newRequest:URLRequest(url:to)) { check($0?.url == to && $0?.value(forHTTPHeaderField:"Authorization") == credential,"rename redirect isolated to provider") }
+  }
+  Wire.replies = [chosenURL:[.init(status:404),.init(status:404),.init(status:200,body:"[]")]]
+  _ = try await chosen.fetch([GitHubRelease].self)
+  check(Wire.takeRequests().map { $0.value(forHTTPHeaderField:"Authorization") } == ["Bearer gh-other","Bearer gh-test",nil],"bounded 404 fallback")
+  Wire.replies = [chosenURL:[.init(status:403,headers:["X-RateLimit-Remaining":"0"])]]
+  do { _ = try await chosen.fetch([GitHubRelease].self);check(false,"rate limit bypassed") }
+  catch let failure as RepositoryRequests.Failure {check((failure.cause as? NBHTTPFailure)?.rateLimited == true && Wire.takeRequests().count == 1,"rate limit stops fallback")}
+  let learned = Download(url:chosenURL), learnedID = "github.com/owner/app"
+  let legacyKey = "RyukSign.gitHubAppIdentifiers", legacyHash = learnedID.sha256()!
+  let learningRoot = URL(fileURLWithPath:CommandLine.arguments[1])
+  let legacyIcons = learningRoot.appendingPathComponent("GitHubIcons")
+  fixtureDefaults.set([legacyHash:"private.legacy.app"],forKey:legacyKey)
+  try FileManager.default.createDirectory(at:legacyIcons,withIntermediateDirectories:true)
+  try Data("private".utf8).write(to:legacyIcons.appendingPathComponent(legacyHash + ".png"))
+  try Data("other".utf8).write(to:legacyIcons.appendingPathComponent("another.png"))
+  GitHubAppInfo.migrateIfNeeded()
+  check(fixtureDefaults.object(forKey:legacyKey) == nil && !FileManager.default.fileExists(atPath:legacyIcons.path) &&
+        GitHubAppInfo.identifier(for:learnedID) == nil && GitHubAppInfo.icon(for:learnedID) == nil,
+        "legacy identifiers and entire mixed-provenance icon directory must be purged")
+  learned.origin = AppOrigin(source:learnedID,appID:learnedID,name:"Example",version:"1")
+  learned.repositoryGeneration = RepositoryProvider.generation
+  let privateCopy = Imported("learned","private.example.app","1")
+  Storage.shared.context.imported = [privateCopy]
+  GitHubAppInfo.learn(from:privateCopy,download:learned)
+  check(GitHubAppInfo.identifier(for:learnedID) == "private.example.app" && GitHubAppInfo.sessionApp(for:learnedID)?.uuid == "learned",
+        "private app identity and icon reference available in memory")
+  check(fixtureDefaults.object(forKey:legacyKey) == nil && fixtureDefaults.object(forKey:"RyukSign.publicGitHubAppIdentifiers") == nil &&
+        GitHubAppInfo.icon(for:learnedID) == nil,
+        "private app identifier and icon did not reach disk")
+  try RepositoryProvider.editGitHub { $0.tokens.removeLast(); $0.sources.removeAll() }
+  check(GitHubAppInfo.identifier(for:learnedID) == nil && GitHubAppInfo.sessionApp(for:learnedID) == nil,"credential mutation evicts learned app")
+  GitHubAppInfo.learn(from:privateCopy,download:learned)
+  check(GitHubAppInfo.identifier(for:learnedID) == nil,"stale import cannot relearn after token change")
+  learned.repositoryGeneration = RepositoryProvider.generation
+  GitHubAppInfo.learn(from:privateCopy,download:learned)
+  GitHubAppInfo.reset()
+  check(GitHubAppInfo.identifier(for:learnedID) == nil && GitHubAppInfo.sessionApp(for:learnedID) == nil,"reset evicts private app")
+  learned.acquisition = PublicAcquisition()
+  learned.completedAssetPath = [chosenURL]
+  let publicCopy = Imported("public","public.example.app","1")
+  GitHubAppInfo.learn(from:publicCopy,download:learned)
+  GitHubAppInfo.migrateIfNeeded()
+  check(GitHubAppInfo.identifier(for:learnedID) == "public.example.app" &&
+        GitHubAppInfo.icon(for:learnedID)?.deletingLastPathComponent().deletingLastPathComponent().path == learningRoot.appendingPathComponent("Caches").path,
+        "repeated migration preserves verified identifiers and non-backed-up icons")
+  GitHubAppInfo.reset()
+  Storage.shared.context.imported = []
   let premiumFile = url("https://premium.example/file.ipa")
   try Storage.shared.grantFixture([premiumFile])
   let item = Keychain.items[PremiumAuthority.key]
@@ -437,9 +541,9 @@ CHECKS = r'''
     checkChain(Wire.takeRequests(),api,publicURL,header,credential)
    }
   }
-  @MainActor func add(_ input: String) async throws -> String {
+  @MainActor func add(_ input: String, local:Bool = true) async throws -> String {
    try await withCheckedThrowingContinuation { continuation in
-    FR.handleSource(input, showAlerts:false) { continuation.resume(with:$0) }
+    FR.handleSource(input, showAlerts:false,allowGitHubRepository:local) { continuation.resume(with:$0) }
    }
   }
   for text in ["https://u:p@github.com/team/app","https://gitlab.com/team/project?Private_Token=hidden","https://test.example/a?access_token=x","https://test.example/a?TOKEN=x",
@@ -469,10 +573,37 @@ CHECKS = r'''
   check(saved?.0 == raw && saved?.1.iconURL?.absoluteString == "https://icons.example/catalog.png","save preserves catalog identity and icon")
   do { _ = try await add("https://github.com/owner/app/raw/main/catalog.json"); check(false,"duplicate catalog ID rejected") }
   catch RepositoryError.alreadyAdded {}
-  check(try await add("Owner/App") == "owner/app","repository slug accepted")
+  _ = Wire.takeRequests()
+  do { _ = try await add("https://github.com/owner/app",local:false); check(false,"remote repository added") }
+  catch RepositoryError.invalidURL { check(Wire.takeRequests().isEmpty,"remote refuses before fetch") }
+  check(try await add("Owner/App") == "app","repository slug accepted as source")
+  let catalogURL = url("https://github.com/owner/app")
+  check(Storage.shared.saved["github.com/owner/app"]?.0 == catalogURL && GitHubSources.shared.repositories.isEmpty,"regular GitHub source is not browser entry")
+  let catalogRow = AltSource(catalogURL)
+  let currentHash = String(repeating:"0",count:64), historicalHash = String(repeating:"1",count:64)
+  func catalogRelease(_ version:Int, digest:String) -> Wire.Reply {
+   .init(status:200,body:#"[{"tag_name":"v\#(version)","draft":false,"prerelease":false,"assets":[{"name":"App.ipa","size":500,"updated_at":"2026-07-25T12:00:00Z","url":"https://api.github.com/repos/owner/app/releases/assets/\#(version)","browser_download_url":"https://github.com/owner/app/releases/download/v\#(version)/App.ipa","digest":"\#(digest)"}]}]"#)
+  }
+  Wire.replies = [url("https://api.github.com/repos/owner/app/releases?per_page=100&page=1"):[catalogRelease(2,digest:"sha256:" + currentHash)],
+                  url("https://api.github.com/repos/owner/app/releases?per_page=100&page=2"):[catalogRelease(1,digest:"SHA256:" + historicalHash)]]
+  await SourcesViewModel.shared.fetchSources([catalogRow],refresh:true)
+  let catalogApp = SourcesViewModel.shared.sources[catalogRow]!.apps[0]
+  check(SourcesViewModel.shared.requiresFreshDownload(for:catalogApp,downloadURL:catalogApp.currentDownloadUrl!) == true &&
+        SourcesViewModel.shared.anonymousCatalog(for:catalogApp) == nil && SourceCache.reads == 1 && SourceCache.writes == 1,"token catalog is private and not cached")
+  check(catalogApp.sha256 == currentHash && catalogApp.currentAppVersion?.sha256 == currentHash,"current GitHub digest in both catalog representations")
+  let older = try await SourcesViewModel.shared.olderVersions(for:catalogApp,page:2)
+  check(older.versions.first?.sha256 == historicalHash,"historical release advertises its own digest")
+  let badIPA = root.appendingPathComponent("wrong.ipa"), downloads = DelegateBoundary()
+  try Data("wrong".utf8).write(to:badIPA)
+  for (version,expected) in [(nil,currentHash),(older.versions.first,historicalHash)] as [(ASRepository.App.Version?,String)] {
+   let selected = downloads.startDownload(for:catalogApp,version:version)
+   do { try ImportVerification.verifyBytes(badIPA,expected:selected?.expectation?.sha256);check(false,"accepted mismatched GitHub release asset") }
+   catch let issue as VerificationNotice {check(issue.rejected && issue.expected == expected,"rejected against the wrong version digest")}
+  }
   do { _ = try await add("https://github.com/owner/app"); check(false,"duplicate repository URL rejected") }
   catch RepositoryError.alreadyAdded {}
-  check(GitHubSources.shared.repositories.map(\.id) == ["owner/app"],"repository saved once")
+  try GitHubSources.shared.add(GitHubRepository("Owner/App"))
+  check(GitHubSources.shared.repositories.map(\.id) == ["owner/app"],"browser still saves separately")
   Wire.denied = [contents:500]; _ = Wire.takeRequests()
   do { _ = try await add(raw.absoluteString); check(false,"server failure is not a public fallback trigger") }
   catch let failure as RepositoryRequests.Failure { check((failure.cause as? NBHTTPFailure)?.status == 500,"server failure status preserved") }
@@ -512,7 +643,7 @@ CHECKS = r'''
   let cdnURL = url("https://cdn.example/fresh?signature=ok"), sameOrigin = url("https://api.github.com/redirected")
   let timed = DelegateBoundary()
   timed.owner.url = assetAPI; timed.owner.browserDownloadURL = assetBrowser
-  Wire.replies = [assetAPI:[.init(status:403)],assetBrowser:[.init(status:0,error:.timedOut),.init(status:200),.init(status:200,body:"resumed public asset")]]
+  Wire.replies = [assetAPI:[.init(status:403)],assetBrowser:[.init(status:0,error:.timedOut),.init(status:200),.init(status:200,body:"PKresumed public asset")]]
   _ = Wire.takeRequests()
   timed.startTransfer(timed.owner)
   await timed.owner.preparation?.value
@@ -521,26 +652,26 @@ CHECKS = r'''
   let timeoutWire = Wire.takeRequests()
   check(timeoutWire.compactMap(\.url) == [assetAPI,assetBrowser,assetBrowser,assetBrowser] &&
         timeoutWire.dropFirst().allSatisfy { !DownloadTransport.hasCredentials($0) } &&
-        resumedPublic == Data("resumed public asset".utf8),"resuming a timed-out anonymous probe never retries the denied credential")
+        resumedPublic == Data("PKresumed public asset".utf8),"resuming a timed-out anonymous probe never retries the denied credential")
   timed._foregroundSession.invalidateAndCancel()
   let lookupAsset = url("https://api.github.com/repos/a/b/releases/assets/7")
   let tagTransfer = DelegateBoundary()
   tagTransfer.owner.url = browser
   let metadata = #"{"id":4,"tag_name":"v1","draft":false,"prerelease":false,"assets":[{"id":7,"name":"App.ipa"}]}"#
   Wire.replies = [lookup:[.init(status:403),.init(status:0,error:.timedOut),.init(status:200,body:metadata)],
-                  lookupAsset:[.init(status:200),.init(status:200,body:"tag asset")]]
+                  lookupAsset:[.init(status:200),.init(status:200,body:"PKtag asset")]]
   _ = Wire.takeRequests()
   tagTransfer.startTransfer(tagTransfer.owner); await tagTransfer.owner.preparation?.value
   check(tagTransfer.owner.isPaused,"anonymous tag lookup timeout pauses")
   let tagBytes:Data? = await withCheckedContinuation { done in tagTransfer.terminal={done.resume(returning:$0)}; tagTransfer.resumeDownload(tagTransfer.owner) }
   let tagWire = Wire.takeRequests()
   check(tagWire.compactMap(\.url) == [lookup,lookup,lookup,lookupAsset,lookupAsset] && tagWire.first?.value(forHTTPHeaderField:"Authorization") == "Bearer gh-test" &&
-        tagWire.dropFirst().allSatisfy { !DownloadTransport.hasCredentials($0) } && tagBytes == Data("tag asset".utf8),"tag lookup resumes anonymously without replaying the denied credential")
+        tagWire.dropFirst().allSatisfy { !DownloadTransport.hasCredentials($0) } && tagBytes == Data("PKtag asset".utf8),"tag lookup resumes anonymously without replaying the denied credential")
   tagTransfer._foregroundSession.invalidateAndCancel()
   let branchTransfer = DelegateBoundary()
   branchTransfer.owner.url = branchRaw
   Wire.replies = [branchAPI:[.init(status:404)],branchRaw:[.init(status:0,error:.timedOut),.init(status:404),.init(status:302,headers:["Location":cdnURL.absoluteString])],
-                  cdnURL:[.init(status:200,body:"branch asset")]]
+                  cdnURL:[.init(status:200,body:"PKbranch asset")]]
   _ = Wire.takeRequests()
   branchTransfer.startTransfer(branchTransfer.owner); await branchTransfer.owner.preparation?.value
   check(branchTransfer.owner.isPaused,"anonymous slash-branch probe timeout pauses")
@@ -548,14 +679,14 @@ CHECKS = r'''
   let resumedBranchWire = Wire.takeRequests()
   check(resumedBranchWire.compactMap(\.url) == [branchAPI,branchRaw,branchRaw,branchRaw,cdnURL] &&
         resumedBranchWire.map { $0.value(forHTTPHeaderField:"Authorization") } == ["Bearer gh-test",nil,nil,"Bearer gh-test",nil] &&
-        branchBytes == Data("branch asset".utf8),"slash-branch resume retains the authenticated raw tail")
+        branchBytes == Data("PKbranch asset".utf8),"slash-branch resume retains the authenticated raw tail")
   branchTransfer._foregroundSession.invalidateAndCancel()
   for (status,target,finalStatus) in [(401,assetAPI,200),(403,sameOrigin,200),(404,cdnURL,200),(403,assetAPI,404)] {
    let m = DelegateBoundary(); let d = m.owner; d.url = assetAPI; d.browserDownloadURL = assetBrowser
-   let success = Wire.Reply(status:200,body:"exact asset bytes")
+   let success = Wire.Reply(status:200,body:"PKexact asset bytes")
    Wire.replies = target == assetAPI ? [assetAPI:[success,.init(status:status)]] :
     [assetAPI:[.init(status:302,headers:["Location":target.absoluteString])],target:[.init(status:status)]]
-   Wire.replies[assetBrowser] = [success,.init(status:finalStatus,body:finalStatus == 200 ? "exact asset bytes" : "private error")]
+   Wire.replies[assetBrowser] = [success,.init(status:finalStatus,body:finalStatus == 200 ? "PKexact asset bytes" : "private error")]
    let sample = try PropertyListSerialization.data(fromPropertyList:["bytes":17],format:.binary,options:0)
    try m.resumeStore.save(sample,id:d.resumeID,freshOnResume:false)
    _ = Wire.takeRequests()
@@ -565,7 +696,7 @@ CHECKS = r'''
    let sent = Wire.takeRequests()
    check(sent.compactMap(\.url) == [assetAPI,target,assetBrowser,assetBrowser],"transfer denial consumes exactly one anonymous candidate")
    check(sent.suffix(2).allSatisfy { !DownloadTransport.hasCredentials($0) } && (target != cdnURL || !DownloadTransport.hasCredentials(sent[1])),"transfer fallback uses no credentials")
-   check(imported == (finalStatus == 200 ? Data("exact asset bytes".utf8) : nil) && d.freshOnResume && m.resumeStore.load(d.resumeID) == nil,"only successful bytes imported; previous resume data deleted")
+   check(imported == (finalStatus == 200 ? Data("PKexact asset bytes".utf8) : nil) && d.freshOnResume && m.resumeStore.load(d.resumeID) == nil,"only successful bytes imported; previous resume data deleted")
    m._foregroundSession.invalidateAndCancel()
   }
   let noAsset = DelegateBoundary()
@@ -574,11 +705,11 @@ CHECKS = r'''
   let cleanFallback = url("https://cdn.example/clean")
   Wire.replies = [lookup:[.init(status:200,body:#"{"id":4,"tag_name":"v1","draft":false,"prerelease":false,"assets":[]}"#)],
                   browser:[.init(status:302,headers:["Location":cleanFallback.absoluteString])],
-                  cleanFallback:[.init(status:200,body:"public release")]]
+                  cleanFallback:[.init(status:200,body:"PKpublic release")]]
   _ = Wire.takeRequests()
   let publicBytes: Data? = await withCheckedContinuation { done in noAsset.terminal={done.resume(returning:$0)}; noAsset.startTransfer(noAsset.owner) }
   let publicWire = Wire.takeRequests()
-  check(publicBytes == Data("public release".utf8) && publicWire.compactMap(\.url) == [lookup,browser,cleanFallback] &&
+  check(publicBytes == Data("PKpublic release".utf8) && publicWire.compactMap(\.url) == [lookup,browser,cleanFallback] &&
         publicWire.dropFirst().allSatisfy { !DownloadTransport.hasCredentials($0) },"missing metadata asset downloads from anonymous browser URL")
   check(DownloadTransport.hasCredentials(publicWire[0]) && noAsset.owner.completedAssetPath == nil,"credentialed missing metadata withholds fallback witness")
   noAsset._foregroundSession.invalidateAndCancel()
@@ -590,7 +721,7 @@ CHECKS = r'''
    m.owner.acquisition = PublicAcquisition()
    let transferURL = probe ? hidden : listed
    Wire.gates[transferURL] = gate
-   Wire.replies = [transferURL:[.init(status:200,body:"download",responseURL:variant == "denied-final" ? hidden : landing)]]
+   Wire.replies = [transferURL:[.init(status:200,body:"PKdownload",responseURL:variant == "denied-final" ? hidden : landing)]]
    if probe {
     Wire.replies[lookup] = [.init(status:404),.init(status:404)]
     Wire.replies[browser] = [.init(status:302,headers:["Location":hidden.absoluteString])]
@@ -607,7 +738,7 @@ CHECKS = r'''
     m.urlSession(m._foregroundSession,task:task,didReceive:challenge) { _,_ in }
    }
    let bytes:Data? = await withCheckedContinuation { done in m.terminal = {done.resume(returning:$0)}; gate.open() }
-   check(bytes == Data("download".utf8),"asset tracing preserves normal import")
+   check(bytes == Data("PKdownload".utf8),"asset tracing preserves normal import")
    if variant == "clean" {
     check(m.owner.completedAssetPath?.first == listed && m.owner.completedAssetPath?.last == landing,"asset trace binds actual final HTTP response")
    } else { check(m.owner.completedAssetPath == nil,"withhold \(variant) asset witness") }
@@ -663,8 +794,8 @@ CHECKS = r'''
   }
   for (first,second,revoked) in [(Wire.Reply(status:401),Wire.Reply(status:404),true),
      (.init(status:404),.init(status:404),true),(.init(status:403),.init(status:0,error:.timedOut),true),
-     (.init(status:403,headers:["X-RateLimit-Remaining":"0"]),.init(status:404),false),
-     (.init(status:403,headers:["Retry-After":"9"]),.init(status:404),false),
+     (.init(status:403,headers:["X-RateLimit-Remaining":"0"]),nil,false),
+     (.init(status:403,headers:["Retry-After":"9"]),nil,false),
      (.init(status:429),nil,false),(.init(status:503),nil,false),(.init(status:0,error:.notConnectedToInternet),nil,false),
      (.init(status:0,error:.timedOut),nil,false)] as [(Wire.Reply,Wire.Reply?,Bool)] {
    await seedUpdate()
@@ -720,7 +851,7 @@ CHECKS = r'''
    m.owner.url = start
    m.owner.acquisition = PublicAcquisition()
    Wire.gates[start] = gate
-   Wire.replies = [start:[.init(status:302,redirect:hop)],hop:[.init(status:302,redirect:landing)],landing:[.init(status:200,body:"release")]]
+   Wire.replies = [start:[.init(status:302,redirect:hop)],hop:[.init(status:302,redirect:landing)],landing:[.init(status:200,body:"PKrelease")]]
    m.startTransfer(m.owner)
    for await _ in gate.entered {break}
    check(m.owner.task?.originalRequest?.url == start && m.owner.freshOnResume && m.owner.resumeClosed,
@@ -732,7 +863,7 @@ CHECKS = r'''
    if hop == blocked {
     check(data == nil && m.owner.isCancelled,"refuse release downgrade")
    } else {
-    check(data == Data("release".utf8),"download anonymous release")
+    check(data == Data("PKrelease".utf8),"download anonymous release")
     let path = m.owner.completedAssetPath
     if hop == hidden { check(path == nil,"denied release hop invalidates provenance") }
     else { check(path?.first == start && path?.contains(hop) == true && path?.last == landing,"trace actual release chain") }
@@ -809,7 +940,7 @@ CHECKS = r'''
   check(store.load(id) == nil,"private feed never persists a real path-only transfer")
   let privateCatalog = SourcesViewModel.shared.sources[source]!
   let choice = AppUpdate.Candidate(sourceID:source.identifier!,sourceName:"Private",repository:privateCatalog,app:privateApp)
-  let retainedUpdate = AppUpdate(id:"app",name:"Private app",installedVersion:"1",libraryUUID:"copy",libraryUUIDs:["copy"],candidates:[choice],isPinned:true)
+  let retainedUpdate = AppUpdate(id:"app",name:"Private app",installedVersion:"1",libraryUUID:"copy",libraryUUIDs:["copy"],candidates:[choice],isPinned:true,isOnlyChoice:true)
   let updatesManager = DownloadManager.shared
   check(checker.autoUpdate(retainedUpdate) && updatesManager.altStarts == [assetURL],"live catalog update starts")
   await SourcesViewModel.shared.fetchSources([source],refresh:true)
@@ -916,7 +1047,9 @@ def test_github_gitlab_auth(mutate=False, denial_mutation=None, asset_mutation=N
             delegates = delegates.replace(old, new)
         backup = (ROOT / "RyukSign/Backend/Observable/BackupManager.swift").read_text()
         premium = (ROOT / "RyukSign/Backend/Observable/PremiumManager.swift").read_text()
-        code = [repository(), (ROOT / "tests/premium_commit_point.swift").read_text(), STUBS[:STUBS.index("final class Storage:")], declaration(STUBS,"final class SkippedUpdatesManager"),
+        code = [repository(), github_catalog(include_learning=True).replace("UserDefaults.standard", "fixtureDefaults"),
+                production("RyukSign/Backend/Observable/DownloadFailure.swift", ("NimbleJSON",)),
+                (ROOT / "tests/premium_commit_point.swift").read_text(), STUBS[:STUBS.index("final class Storage:")], declaration(STUBS,"final class SkippedUpdatesManager"),
                 declaration(STUBS,"enum AutoSignManager"),
                 "@MainActor extension PremiumManager { enum PremiumError:Error {case empty, noDeviceID}; func refresh() {}; "
                 "func activate(_ urls:[URL]) async throws -> Int {try await _activate(with:urls,generation:PremiumAuthority.generation)}\n"
@@ -953,11 +1086,12 @@ def test_github_gitlab_auth(mutate=False, denial_mutation=None, asset_mutation=N
                 + "\n" + declaration(manager,"func resumeDownload(")
                 + "\n" + declaration(manager,"private static func _versionSuffix(")
                 + "\n@MainActor " + declaration(manager[manager.index("// MARK: - Source Apps"):],"func startDownload(")
-                + "\n" + declaration(delegates,"func pauseForNetworkError(") + "\n}",
+                + "\n" + "\n".join(declaration(delegates,name) for name in ("func pauseForNetworkError(", "func handleFailure(", "private func retry(")) + "\n}",
                 "struct ResumeManager { let resumeStore: DownloadResumeStore\n"
                 + declaration(manager, "func saveResumeData(") + "\n" + declaration(manager, "func closeResumeData(") + "\n}",
                 "enum VersionCheck {\n" + declaration(versions, "static func isNewerVersion(")
                 + "\n" + declaration(versions, "static func isNewerGitHubVersion(")
+                + "\n" + declaration(versions, "private static func _prerelease(")
                 + "\n" + declaration(versions, "private static func _components(") + "\n}"]
         for path in files:
             text = path.read_text()

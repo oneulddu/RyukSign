@@ -27,7 +27,8 @@ struct TweakHandler {
 }
 final class OptionsManager { static let shared = OptionsManager(); var options = Options() }
 final class CertificatePair { var password: String? = "test"; var nickname: String? = "test" }
-enum SigningFileHandlerError: Error { case missingCertifcate, signFailed, disinjectFailed }
+struct ProvisioningProfile { let url: URL }
+enum SigningFileHandlerError: Error { case missingCertifcate, signFailed, disinjectFailed, appNotFound }
 extension String {
     static func localized(_ value: String, arguments: String...) -> String { value }
 }
@@ -58,7 +59,8 @@ enum Zsign {
     static var disinjectResult = true
     static func removeDylibs(appExecutable: String, using: [String]) -> Bool { disinjectResult }
     static func sign(appPath: String, provisionPath: String = "", p12Path: String = "",
-                     p12Password: String = "", entitlementsPath: String, adhoc: Bool = false,
+                     p12Password: String = "", entitlementsPath: String,
+                     profiles: [String: (provision: String, entitlements: String)] = [:], adhoc: Bool = false,
                      removeProvision: Bool, completion: ((Bool) -> Void)? = nil) -> Bool {
         calls += 1
         provisioningRemoved = removeProvision
@@ -68,6 +70,9 @@ enum Zsign {
 }
 ''' + handler + r'''
 final class CommitGate {
+    @MainActor var _profile: ProvisioningProfile? = nil
+    var profiles: [String: (provision: String, entitlements: String)] = [:]
+    @MainActor func _extensionProfiles(in app: URL) throws -> [String: (provision: String, entitlements: String)] { profiles }
     func _logStep(_ step: String) {}
     var _options = Options()
     var appCertificate: CertificatePair? = CertificatePair()
@@ -90,8 +95,7 @@ final class CommitGate {
         assert(plist.write(to: bundle.appendingPathComponent("Info.plist"), atomically: true))
         Zsign.result = true
         Zsign.callback = true
-        func mustNotPublish(_ reason: String) async throws {
-            let gate = CommitGate()
+        func mustNotPublish(_ reason: String, gate: CommitGate = CommitGate()) async throws {
             do { try await gate.modify() } catch {
                 guard gate.moves == 0, gate.registrations == 0 else { exit(1) }
                 return
@@ -116,6 +120,43 @@ final class CommitGate {
             print("FAIL: rejected a valid app with unsigned resources: \(error)"); exit(1)
         }
         assert(resourceApp.moves == 1 && resourceApp.registrations == 1)
+        let nested = CommitGate()
+        let path = "PlugIns/Share.appex"
+        let share = bundle.appendingPathComponent(path)
+        let expected = bundle.deletingLastPathComponent().appendingPathComponent("Share.mobileprovision")
+        let provision = Data("requested profile".utf8)
+        try provision.write(to: expected)
+        nested.profiles[path] = (expected.path, "")
+        try FileManager.default.createDirectory(at: share, withIntermediateDirectories: true)
+        let shareInfo: NSDictionary = ["CFBundleExecutable": "Share"]
+        assert(shareInfo.write(to: share.appendingPathComponent("Info.plist"), atomically: true))
+        let embedded = share.appendingPathComponent("embedded.mobileprovision")
+        let signature = share.appendingPathComponent("_CodeSignature")
+        try FileManager.default.createDirectory(at: signature, withIntermediateDirectories: false)
+        let manifest = signature.appendingPathComponent("CodeResources")
+        try Data("resources".utf8).write(to: manifest)
+        try provision.write(to: embedded)
+        try await mustNotPublish("missing targeted extension executable", gate: nested)
+        let shareExe = share.appendingPathComponent("Share")
+        try Data("not Mach-O".utf8).write(to: shareExe)
+        Zsign.unsigned = "Share"
+        try await mustNotPublish("unsigned targeted extension", gate: nested)
+        Zsign.unsigned = nil
+        try magic.write(to: shareExe)
+        try FileManager.default.removeItem(at: manifest)
+        try await mustNotPublish("missing extension CodeResources", gate: nested)
+        try Data("resources".utf8).write(to: manifest)
+        try FileManager.default.removeItem(at: embedded)
+        try await mustNotPublish("missing requested extension profile", gate: nested)
+        try Data("old profile".utf8).write(to: embedded)
+        try await mustNotPublish("wrong extension profile", gate: nested)
+        try FileManager.default.removeItem(at: embedded)
+        try FileManager.default.createSymbolicLink(at: embedded, withDestinationURL: expected)
+        try await mustNotPublish("linked extension profile", gate: nested)
+        try FileManager.default.removeItem(at: embedded)
+        try provision.write(to: embedded)
+        try await nested.modify()
+        assert(nested.moves == 1 && nested.registrations == 1)
         // Return value and callback are independent failure signals in the existing bridge.
         let cases: [(Bool, Bool?)] = [
             (false, nil), (false, false), (false, true),
