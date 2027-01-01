@@ -67,6 +67,42 @@ class Download: Identifiable, @unchecked Sendable {
 	var resumeClosed = false
 	var preparation: Task<Void, Never>?
 	var pendingFileURL: URL?
+	private var pendingProgress: (bytes: Int64, total: Int64)?
+	private var lastProgressUptime: TimeInterval?
+
+	func resetProgressThrottle() {
+		pendingProgress = nil
+		lastProgressUptime = nil
+	}
+
+	func recordProgress(bytes: Int64, expected: Int64) -> Bool {
+		let total = expected > 0 ? expected : (pendingProgress?.total ?? totalBytes)
+		pendingProgress = (bytes, total)
+		let now = ProcessInfo.processInfo.systemUptime
+		if let lastProgressUptime, now - lastProgressUptime < 1.0 / 12 {
+			// `phase` refuses a pause once everything arrived, so that step is never held back.
+			let completes = bytes >= total && bytesDownloaded < total
+			guard total > 0, completes || abs(Double(bytes) - Double(bytesDownloaded)) >= Double(total) / 100 else { return false }
+		}
+		return flushProgress(now: now)
+	}
+
+	@discardableResult
+	func flushProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+		guard let pendingProgress else { return false }
+		self.pendingProgress = nil
+		let (bytes, total) = pendingProgress
+		guard bytes != bytesDownloaded || total != totalBytes else { return false }
+		lastProgressUptime = now
+		if bytesDownloaded != bytes { bytesDownloaded = bytes }
+		if totalBytes != total { totalBytes = total }
+		if total > 0 {
+			let fraction = Double(bytes) / Double(total)
+			if progress != fraction { progress = fraction }
+		}
+		return true
+	}
+
 	/// Owned by this Download instance, so same-named downloads never replace each other.
 	let stagingDirectory = FileManager.default.downloadStaging
 		.appendingPathComponent(UUID().uuidString, isDirectory: true)

@@ -14,6 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 KIT = ROOT / "NimbleKit/Sources/NimbleJSON"
 APP = ROOT / "RyukSign/Backend/GitHub"
+download_model = production("RyukSign/Backend/Observable/Download.swift")
 
 BOUNDARIES = r'''
 import Combine
@@ -58,7 +59,7 @@ final class Wire: URLProtocol {
  static var deniedWhenAuthorized: [URL: Int] = [:]
  static var privateRaw: URL?
  static var publicSources: Set<URL> = []
- struct Reply { let status: Int; var headers: [String:String] = [:]; var body = ""; var error: URLError.Code?; var responseURL:URL? }
+ struct Reply { let status: Int; var headers: [String:String] = [:]; var body = ""; var error: URLError.Code?; var responseURL:URL?; var redirect:URL? }
  static var replies = [URL:[Reply]]()
  static let lock = NSLock()
  static var requests = [URLRequest]()
@@ -79,6 +80,12 @@ final class Wire: URLProtocol {
     guard Self.replies[url]?.isEmpty == false else { return nil }; return Self.replies[url]!.removeFirst()
   }) {
    if let e = step.error { client!.urlProtocol(self,didFailWithError:URLError(e)); return }
+   if let redirect = step.redirect {
+    let response = HTTPURLResponse(url:url,statusCode:step.status,httpVersion:nil,headerFields:["Location":redirect.absoluteString])!
+    let deliver = { [self] in client!.urlProtocol(self,wasRedirectedTo:URLRequest(url:redirect),redirectResponse:response) }
+    if let gate = Self.lock.withLock({ Self.gates.removeValue(forKey:url) }) {gate.hold(deliver)} else {deliver()}
+    return
+   }
    status = step.status; headers = step.headers; body = step.body
    responseURL = step.responseURL ?? url
   } else if let denied = Self.denied[url] ?? (authorized ? Self.deniedWhenAuthorized[url] : nil) {
@@ -170,6 +177,7 @@ struct PublicCatalog {
  static func acquisition(_ app: ASRepository.App, url: URL, version: String?, expectation: ImportExpectation?) -> PublicAcquisition? { nil }
 }
 final class Download {
+''' + download_model[download_model.index("private var pendingProgress:"):download_model.index("/// Owned by this Download instance")] + r'''
  var iconURL:URL?
  var isPausedByUser = false, canPause = true
  var acquisition:PublicAcquisition?
@@ -617,8 +625,10 @@ CHECKS = r'''
    let gate=Wire.Gate()
    Wire.gates=[assetBrowser:gate]
    Wire.replies=[assetAPI:[.init(status:200),.init(status:403)],assetBrowser:[.init(status:200)]]
+   d.bytesDownloaded=10; d.totalBytes=100; d.progress=0.1
    _ = Wire.takeRequests()
    m.startTransfer(d); for await _ in gate.entered {break}
+   check(d.bytesDownloaded == 0 && d.totalBytes == 0 && d.progress == 0,"anonymous fallback starts at zero")
    let preparation=d.preparation
    if pause { m.pauseDownload(d) } else {m.cancelDownload(d)}
    gate.open(); await preparation?.value
@@ -702,6 +712,35 @@ CHECKS = r'''
   let publicTag = url("https://github.com/a/b/releases/download/feature%2Fx/App.ipa")
   try gh.setToken(nil)
   check(try await DownloadTransport.resolve(publicTag).request.url?.absoluteString == Wire.assetLocation,"encoded slash in public release tag")
+  try gl.setToken(nil)
+  _ = Wire.takeRequests()
+  let blocked = url("http://cdn.example/blocked")
+  for (start,hop) in [(assetBrowser,listed),(labBrowser,listed),(assetBrowser,hidden),(labBrowser,blocked)] {
+   let m = DelegateBoundary(), gate = Wire.Gate()
+   m.owner.url = start
+   m.owner.acquisition = PublicAcquisition()
+   Wire.gates[start] = gate
+   Wire.replies = [start:[.init(status:302,redirect:hop)],hop:[.init(status:302,redirect:landing)],landing:[.init(status:200,body:"release")]]
+   m.startTransfer(m.owner)
+   for await _ in gate.entered {break}
+   check(m.owner.task?.originalRequest?.url == start && m.owner.freshOnResume && m.owner.resumeClosed,
+         "first anonymous release request belongs to the download, not a probe")
+   let data:Data? = await withCheckedContinuation { done in m.terminal={done.resume(returning:$0)}; gate.open() }
+   let sent = Wire.takeRequests()
+   check(sent.allSatisfy { !DownloadTransport.hasCredentials($0) } && sent.compactMap(\.url) == (hop == blocked ? [start] : [start,hop,landing]),
+         "follow anonymous release redirects without cleartext or extra requests")
+   if hop == blocked {
+    check(data == nil && m.owner.isCancelled,"refuse release downgrade")
+   } else {
+    check(data == Data("release".utf8),"download anonymous release")
+    let path = m.owner.completedAssetPath
+    if hop == hidden { check(path == nil,"denied release hop invalidates provenance") }
+    else { check(path?.first == start && path?.contains(hop) == true && path?.last == landing,"trace actual release chain") }
+   }
+   m._foregroundSession.invalidateAndCancel()
+  }
+  Wire.replies = [:]
+  try gl.setToken("gl-test")
   try gh.setToken("gh-test")
   let docs = root.appendingPathComponent("Documents"), store = DownloadResumeStore(caches:root.appendingPathComponent("Caches"), documents:docs)
   let id = UUID(), fm = FileManager.default

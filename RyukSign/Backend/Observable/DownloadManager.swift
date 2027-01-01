@@ -337,7 +337,17 @@ class DownloadManager: NSObject, ObservableObject {
 		progressUpdateTimer = nil
 	}
 
+	private func flushPendingProgress() {
+		for download in downloads {
+			download.lifecycle.withLock {
+				guard !download.isCancelled, !download.isPaused else { return }
+				download.flushProgress()
+			}
+		}
+	}
+
 	private func handleProgressTick() {
+		flushPendingProgress()
 		sampleDownloadSpeed()
 		if downloads.contains(where: \.isPaused), activeNetworkDownloads.isEmpty, processingDownloads.isEmpty {
 			if let since = _pausedSince {
@@ -599,6 +609,7 @@ class DownloadManager: NSObject, ObservableObject {
 		download.lifecycle.lock()
 		defer { download.lifecycle.unlock() }
 		download.preparation?.cancel()
+		download.resetProgressThrottle()
 		let resumed = download.resumedRequests
 		let lookup = download.resumedReleaseLookup
 		download.preparation = Task { @MainActor in
@@ -615,7 +626,8 @@ class DownloadManager: NSObject, ObservableObject {
 				if let resumed {
 					transport = try await DownloadTransport.prepare(resumed, probe: true) { try remember($0, lookup: nil) }
 				} else {
-					transport = try await DownloadTransport.resolve(download.url, browserURL: download.browserDownloadURL, resumedReleaseLookup: lookup, protectResume: {
+					transport = try await DownloadTransport.resolve(download.url, browserURL: download.browserDownloadURL,
+						resumedReleaseLookup: lookup, validatesRedirects: true, protectResume: {
 						if !Task.isCancelled { self.forbidResume(for: download) }
 					}, willReleaseLookup: { try remember(nil, lookup: $0) }, willProbe: { try remember($0, lookup: nil) })
 				}
@@ -743,6 +755,7 @@ class DownloadManager: NSObject, ObservableObject {
 		download.lifecycle.lock()
 		defer { download.lifecycle.unlock() }
 		guard download.isActive else { return }
+		download.flushProgress()
 		guard download.canPause else { return }
 		download.isPausedByUser = byUser
 		download.preparation?.cancel()
@@ -867,7 +880,7 @@ class DownloadManager: NSObject, ObservableObject {
 			defer { dl.lifecycle.unlock() }
 			guard !dl.isCancelled else { return }
 			self.objectWillChange.send()
-			dl.progress = 1.0
+			if dl.progress != 1 { dl.progress = 1 }
 			// Retry point if the import dies before it finishes.
 			dl.pendingFileURL = url
 			self.beginImport(for: dl)

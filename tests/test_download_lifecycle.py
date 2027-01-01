@@ -20,6 +20,7 @@ methods = methods[:methods.index('\t@MainActor func startGitHubDownload')]
 methods += between('\tfunc getDownloadTask(', '\n\tvar nonManualDownloads:')
 methods += between('\tfunc pauseDownload(', '\n\tfunc pauseAllDownloads(')
 methods += '\n' + declaration(source,'func resumeDownload(') + '\n'
+methods += between('\tprivate func flushPendingProgress(', '\n\tprivate func sampleDownloadSpeed(')
 methods += between('\tfunc getDownloadIndex(', '\n\tfunc getDownloadTask(')
 methods += between('\tfunc handlePackageFile(', '\n}\n\n// MARK: - Source Apps')
 delegates = (root / 'RyukSign/Backend/Observable/DownloadManager+Delegates.swift').read_text()
@@ -34,6 +35,10 @@ batch_sign = production('RyukSign/Backend/Observable/BatchJobRunner.swift', ('Sw
 fr = production('RyukSign/Utilities/FR.swift')
 signing = fr[fr.index('\t@MainActor static func signPackageFile('):fr.index('\tstatic func handleCertificateFiles(')]
 download_model = (root / 'RyukSign/Backend/Observable/Download.swift').read_text()
+phase = declaration(production('RyukSign/Backend/Observable/DownloadProgressAttributes.swift'), 'enum DownloadPhase:')
+eligibility = '\n'.join([declaration(download_model, 'var phase: DownloadPhase'), declaration(download_model, 'var canPause:'),
+                         declaration(production('RyukSign/Views/Download/DownloadPhaseStyle.swift'), 'var canCancel:')])
+progress = download_model[download_model.index('private var pendingProgress:'):download_model.index('/// Owned by this Download instance')]
 staging = download_model[download_model.index('\t/// Owned by this Download instance'):download_model.index('\tlet id: String')]
 staging += declaration(download_model, '\tfunc stageFile(').replace('func stageFile(', 'func stageAfterLookup(')
 staging += '\n' + declaration(download_model, '\tfunc removeStagedFiles(')
@@ -182,9 +187,13 @@ struct PublicCatalog {
  static func committed() throws -> Self { Self() }
  func publicPath(_ path:[URL]) -> Bool { path.allSatisfy { $0.scheme == "https" } }
 }
+''' + phase + r'''
+var uptime: TimeInterval = 0
 final class Download {
+''' + progress.replace("ProcessInfo.processInfo.systemUptime", "uptime") + r'''
  var isPausedByUser = false
- var canPause: Bool { !isImporting && !isSigning }
+ let onlyArchiving = false
+''' + eligibility + r'''
  var origin: AppOrigin?
  let expectation: ImportExpectation?
  var acquisition:PublicAcquisition?
@@ -200,7 +209,11 @@ final class Download {
  var browserDownloadURL:URL?, nextRequests:RepositoryRequests?, resumedRequests:RepositoryRequests?, resumedReleaseLookup:RepositoryRequests?, preparation:Task<Void,Never>?
  var beforeStaging:(()->Void)?
 ''' + staging + "\n" + declaration(download_model, "func recordAssetHop(") + r'''
- var bytesDownloaded:Int64=0; var totalBytes:Int64=0; var progress:Double=0; var unpackageProgress:Double=0
+ var byteWrites=0, totalWrites=0, progressWrites=0
+ var bytesDownloaded:Int64=0 {didSet {byteWrites+=1}}
+ var totalBytes:Int64=0 {didSet {totalWrites+=1}}
+ var progress:Double=0 {didSet {progressWrites+=1}}
+ var unpackageProgress:Double=0
  func stageFile(at location:URL,suggestedFilename:String?) throws ->URL {
   beforeStaging?()
   return try stageAfterLookup(at:location,suggestedFilename:suggestedFilename)
@@ -221,6 +234,10 @@ final class DownloadManager:NSObject,URLSessionDownloadDelegate,@unchecked Senda
  var completedDownloadNames:[String]=[]; var errorDelegate:ErrorDelegate?
  var downloadActivity:Any?; var finishedDownloadingIDs=Set<String>(); var allActivityDownloads:[String:Int]=[:]
  var lastUpdateTime=Date(); var updateThrottle:TimeInterval=2
+ var activeNetworkDownloads:[Download] {downloads.filter(\.isActive)}
+ var processingDownloads:[Download]=[], _pausedSince:Date?, backgroundTaskManager:BackgroundTaskManager?
+ func sampleDownloadSpeed() {}; func endProgressTimer() {}; func updateMergedProgressNotification() {}
+ func tick() {handleProgressTick()}
  let resumeStore=DownloadResumeStore(caches:URL(fileURLWithPath:CommandLine.arguments[2]),documents:URL(fileURLWithPath:CommandLine.arguments[2]))
 ''' + declaration(source,"func saveResumeData(") + "\n" + declaration(source,"func closeResumeData(") + r'''
  func releaseKeepAliveIfIdle() {}
@@ -254,6 +271,58 @@ let base=CommandLine.arguments[1]
 let records=CommandLine.arguments[2]
 let expected=Data((0..<65536).map {UInt8($0 % 256)})
 var failures=0
+func write(_ manager:DownloadManager,_ task:URLSessionDownloadTask,_ bytes:Int64,_ total:Int64 = -1) {
+ manager.urlSession(manager._foregroundSession,downloadTask:task,didWriteData:1,totalBytesWritten:bytes,totalBytesExpectedToWrite:total)
+}
+do {
+ let m=DownloadManager(), url=URL(string:base+"/progress")!
+ let d=Download(id:"progress",url:url,appName:nil,appDescription:nil)
+ let task=m._foregroundSession.downloadTask(with:url)
+ m.downloads=[d]; d.isActive=true; d.task=task
+ write(m,task,1,100000)
+ precondition(d.bytesDownloaded == 1 && d.progress == 0.00001)
+ for n in 2...2500 {write(m,task,Int64(n),100000)}
+ precondition(d.byteWrites == 3 && d.totalWrites == 1 && d.progressWrites == 3,"bounded one-percent updates")
+ uptime=0.09
+ write(m,task,2501)
+ precondition(d.bytesDownloaded == 2501 && d.totalBytes == 100000)
+ write(m,task,2502,200000); write(m,task,2503,0)
+ uptime=1; m.tick()
+ precondition(d.bytesDownloaded == 2503 && d.progress == 2503.0/200000,"flush stalled tail with last known total")
+ write(m,task,2504); m.pauseDownload(d)
+ write(m,task,2505); m.tick()
+ precondition(d.isPaused && d.bytesDownloaded == 2504 && d.progress == 2504.0/200000)
+ m.resumeDownload(d)
+ d.preparation?.cancel()
+ let replacement=m._foregroundSession.downloadTask(with:url)
+ d.task=replacement
+ write(m,task,9000)
+ precondition(d.bytesDownloaded == 2504 && d.totalBytes == 200000 && d.progress == 2504.0/200000)
+ write(m,replacement,2505)
+ precondition(d.bytesDownloaded == 2505 && d.progress == 2505.0/200000,"first resumed callback publishes immediately")
+ m._foregroundSession.invalidateAndCancel()
+}
+do {
+ let m=DownloadManager(), url=URL(string:base+"/last-chunk")!
+ let d=Download(id:"last-chunk",url:url,appName:nil,appDescription:nil)
+ let task=m._foregroundSession.downloadTask(with:url)
+ m.downloads=[d]; d.isActive=true; d.task=task
+ write(m,task,995,1000)
+ write(m,task,997)
+ d.isActive=false
+ m.pauseDownload(d)
+ precondition(d.bytesDownloaded == 995 && d.progress == 0.995,"inactive pause must not publish")
+ d.isActive=true
+ write(m,task,1000)
+ precondition(d.progress == 1 && !d.canPause && !d.canCancel,"the last chunk is published at once")
+ m.pauseDownload(d)
+ precondition(d.isActive && !d.isPaused && d.bytesDownloaded == 1000 && d.progress == 1 && d.phase == .importing)
+ let temp=URL(fileURLWithPath:records+"/last-chunk-temp")
+ try expected.write(to:temp)
+ m.urlSession(m._foregroundSession,downloadTask:task,didFinishDownloadingTo:temp)
+ precondition(d.importedBytes == expected,"refused pause must still allow completion")
+ m._foregroundSession.invalidateAndCancel()
+}
 for path in ["fast", "slow"] {
  let manager=DownloadManager()
  let d=manager.startDownload(from:URL(string:base+"/"+path)!)
@@ -378,10 +447,13 @@ do {
  }
 
  let racing=version("finished-but-cancelled","racing")
+ write(manager,racing.task!,1,100000)
+ write(manager,racing.task!,2)
  racing.beforeStaging={manager.cancelDownload(racing)}
  let temp=URL(fileURLWithPath:records+"/delegate-temp")
  try expected.write(to:temp)
  manager.urlSession(manager._foregroundSession,downloadTask:racing.task!,didFinishDownloadingTo:temp)
+ precondition(racing.bytesDownloaded == 2 && racing.progress == 0.00002,"flush before staging")
  let cleaned = !FileManager.default.fileExists(atPath:racing.stagingDirectory.path) && racing.importedBytes == nil
  print("\(cleaned ? "PASS":"FAIL") cancel after task lookup leaves no staged payload")
  if !cleaned {failures+=1}
@@ -390,12 +462,18 @@ do {
 let resumedManager=DownloadManager()
 let original=URL(string:base+"/already-denied")!
 let resumedDownload=Download(id:"resume",url:original,appName:nil,appDescription:nil)
-resumedDownload.isPaused=true
+let priorTask=resumedManager._foregroundSession.downloadTask(with:original)
+resumedDownload.task=priorTask; resumedDownload.isActive=true
+resumedManager.downloads=[resumedDownload]
+write(resumedManager,priorTask,1,100000)
+write(resumedManager,priorTask,2)
+resumedManager.terminalCompletion(resumedManager._foregroundSession,task:priorTask,didCompleteWithError:URLError(.timedOut))
+precondition(resumedDownload.isPaused && resumedDownload.bytesDownloaded == 2 && resumedDownload.progress == 0.00002)
 resumedDownload.resumedRequests=try RepositoryRequests(primary:RepositoryAttempt(URL(string:base+"/remaining-primary")!,cacheable:false),
                                                        fallbacks:[RepositoryAttempt(URL(string:base+"/remaining-tail")!,cacheable:false)])
-resumedManager.downloads=[resumedDownload]
 resumedManager.onCompletion={
  DispatchQueue.main.async {
+  precondition(resumedDownload.bytesDownloaded == 65536 && resumedDownload.totalBytes == 65536 && resumedDownload.progress == 1)
   let ok = resumedDownload.importedBytes == expected && !FileManager.default.fileExists(atPath:records+"/already-denied")
   print("\(ok ? "PASS":"FAIL") paused transfer resumes the suffix without restarting the original URL")
   resumedManager._foregroundSession.invalidateAndCancel()
@@ -403,6 +481,8 @@ resumedManager.onCompletion={
  }
 }
 resumedManager.resumeDownload(resumedDownload)
+write(resumedManager,priorTask,3)
+precondition(resumedDownload.bytesDownloaded == 2 && resumedDownload.totalBytes == 100000 && resumedDownload.progress == 0.00002)
 RunLoop.main.run()
 '''
 server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)

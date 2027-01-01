@@ -27,7 +27,8 @@ struct DownloadTransport {
 	}
 	static let credentialHeaders = AuthRedirectPolicy.credentialHeaders
 
-	static func resolve(_ url: URL, browserURL: URL? = nil, resumedReleaseLookup: RepositoryRequests? = nil, protectResume: () -> Void = {},
+	static func resolve(_ url: URL, browserURL: URL? = nil, resumedReleaseLookup: RepositoryRequests? = nil,
+						validatesRedirects: Bool = false, protectResume: () -> Void = {},
 						willReleaseLookup: (RepositoryRequests) throws -> Void = { _ in },
 						willProbe: (RepositoryRequests?) throws -> Void = { _ in }) async throws -> Self {
 		var candidates: RepositoryRequests
@@ -40,7 +41,8 @@ struct DownloadTransport {
 		}
 
 		var probe = !candidates.fallbacks.isEmpty
-		if candidates.primary.isAuthenticated || sensitive(candidates.primary.request) { protectResume() }
+		let protectedRequest = candidates.primary.isAuthenticated || sensitive(candidates.primary.request)
+		if protectedRequest { protectResume() }
 		var browser = browserURL
 		var completedLookup = false
 		var lookupPath: [URL]? = resumedReleaseLookup == nil ? [url] : nil
@@ -86,13 +88,17 @@ struct DownloadTransport {
 			candidates.fallbacks = [try RepositoryAttempt(browser, cacheable: false, authoritative: false)]
 		}
 		if probe { protectResume() }
+		let direct = validatesRedirects && !completedLookup && resumedReleaseLookup == nil &&
+			candidates.fallbacks.isEmpty && !protectedRequest
 		do {
-			return try await prepare(candidates, probe: probe, keepInitialCursor: completedLookup, lookupPath: lookupPath, willProbe: willProbe)
+			return try await prepare(candidates, probe: probe && !direct, freshOnResume: probe,
+									 keepInitialCursor: completedLookup, lookupPath: lookupPath, willProbe: willProbe)
 		}
 		catch let failure as RepositoryRequests.Failure { throw failure.cause }
 	}
 
-	static func prepare(_ candidates: RepositoryRequests, probe: Bool, keepInitialCursor: Bool = true, lookupPath: [URL]? = [],
+	static func prepare(_ candidates: RepositoryRequests, probe: Bool, freshOnResume: Bool = false,
+						keepInitialCursor: Bool = true, lookupPath: [URL]? = [],
 						willProbe: (RepositoryRequests?) throws -> Void = { _ in }) async throws -> Self {
 		let result = try await candidates.perform(willAttempt: { cursor in
 			if probe { try willProbe(keepInitialCursor || cursor.fallbacks.count < candidates.fallbacks.count ? cursor : nil) }
@@ -116,7 +122,7 @@ struct DownloadTransport {
 			return (request, trace)
 		}
 		let (request, trace) = result.value
-		return Self(request: request, freshOnResume: probe || candidates.primary.isAuthenticated || sensitive(request),
+		return Self(request: request, freshOnResume: freshOnResume || probe || candidates.primary.isAuthenticated || sensitive(request),
 					nextRequests: result.remaining, premiumAttempt: request.value(forHTTPHeaderField: "ryukSignUUID") == nil ? nil : result.attempt.premiumAttempt,
 					assetTrace: trace)
 	}

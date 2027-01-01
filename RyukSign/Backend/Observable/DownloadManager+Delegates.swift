@@ -47,15 +47,16 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		download.lifecycle.lock()
 		defer { download.lifecycle.unlock() }
 		guard download.task === downloadTask, !download.isPaused, !download.isCancelled else { return }
+		download.flushProgress()
 		if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
 			if NBHTTPFailure(http).permitsAnonymousAttempt, let next = download.nextRequests {
 				download.task = nil
 				download.nextRequests = nil
 				download.resumedRequests = next
 				download.resumedReleaseLookup = nil
-				download.progress = 0
-				download.bytesDownloaded = 0
-				download.totalBytes = 0
+				if download.progress != 0 { download.progress = 0 }
+				if download.bytesDownloaded != 0 { download.bytesDownloaded = 0 }
+				if download.totalBytes != 0 { download.totalBytes = 0 }
 				forbidResume(for: download)
 				startTransfer(download)
 				return
@@ -117,20 +118,12 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		defer { download.lifecycle.unlock() }
 		guard download.task === downloadTask, !download.isPaused, !download.isCancelled else { return }
 
-		download.bytesDownloaded = totalBytesWritten
-
-		if totalBytesExpectedToWrite > 0 {
-			download.totalBytes = totalBytesExpectedToWrite
-			download.progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-		} else if download.totalBytes > 0 {
-			// Server returned 0; fall back to the last known total.
-			download.progress = Double(totalBytesWritten) / Double(download.totalBytes)
-		}
+		guard download.recordProgress(bytes: totalBytesWritten, expected: totalBytesExpectedToWrite) else { return }
 
 		let activeDownloads = self.downloads.filter { $0.progress > 0 && $0.progress < 1.0 && !$0.isPaused }
 		if !activeDownloads.isEmpty {
 			if self.isAppInBackground {
-				// Fresh runtime assertion per chunk keeps the download and Live Activity alive in the background.
+				// Overlap assertions between progress publications.
 				let taskID = UIApplication.shared.beginBackgroundTask {}
 
 				if self.downloadActivity != nil {
@@ -170,6 +163,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 		download.lifecycle.lock()
 		defer { download.lifecycle.unlock() }
 		guard download.task === task, !download.isCancelled else { return }
+		if !download.isPaused { download.flushProgress() }
 
 		// Cancelled — stash resume data and bail.
 		if nsError.code == NSURLErrorCancelled {
