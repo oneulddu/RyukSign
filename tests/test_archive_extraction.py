@@ -46,6 +46,10 @@ def verify(work, optimized):
     zip_fixture('empty-files.zip', [(f'files/{i}', b'') for i in range(4000)])
     large = bytes(range(256)) * 4097
     zip_fixture('large.ipa', [('Payload/Test.app/file', large)])
+    with zipfile.ZipFile(work / 'capacity.ipa', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        with archive.open('Payload/Test.app/file', 'w') as member:
+            for _ in range(65):
+                member.write(bytes(1 << 20))
     with zipfile.ZipFile(work / 'mixed.zip', 'w') as archive:
         for index in range(8):
             archive.writestr(f'stored-{index}', b'x' * (index + 1), compress_type=zipfile.ZIP_STORED)
@@ -728,6 +732,21 @@ final class CommitProgress: Progress, @unchecked Sendable {
         }
         assert(try Data(contentsOf: file) == marker)
         assert(try Data(contentsOf: held) == Data((0..<(256 * 4097)).map { UInt8($0 % 256) }))
+
+        let swapped = fresh(), originalParent = fresh()
+        let parent = swapped.appendingPathComponent("Payload/Test.app")
+        let leaf = parent.appendingPathComponent("file")
+        do {
+            try ArchiveExtraction.unzip(root.appendingPathComponent("large.ipa"), to: swapped, policy: .userImport, checkpoint: {
+                if fm.fileExists(atPath: leaf.path), !fm.fileExists(atPath: originalParent.path) {
+                    try fm.moveItem(at: parent, to: originalParent)
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+                    try marker.write(to: leaf)
+                }
+            })
+            fatalError("Accepted replaced parent directory")
+        } catch Archive.ArchiveError.invalidEntryPath {}
+        assert(try Data(contentsOf: leaf) == marker)
 
         for alias in [false, true] {
             let original = try Data(contentsOf: src("desc-0-1-crc")), target = fresh(), source = fresh()

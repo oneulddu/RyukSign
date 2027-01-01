@@ -27,12 +27,56 @@ public enum ArchiveImportPolicy {
     }
 
     public func requireSpace(_ bytes: UInt64, available: Int64?) throws {
+        _ = try checkedSurplus(for: bytes, available: available)
+    }
+
+    private func checkedSurplus(for bytes: UInt64, available: Int64?) throws -> UInt64? {
         guard let available, available >= 0 else {
             if self == .remoteCLI { throw ArchiveAdmissionError.capacityUnavailable }
-            return
+            return nil
         }
         guard available >= Self.reserveBytes, bytes <= UInt64(available - Self.reserveBytes) else {
             throw ArchiveAdmissionError.insufficientSpace
+        }
+        return UInt64(available - Self.reserveBytes)
+    }
+
+    public struct SpaceBudget {
+        static let sliceBytes = UInt64(reserveBytes) / 4
+        private let policy: ArchiveImportPolicy
+        private let unit: UInt64
+        private let capacity: () -> Int64?
+        private var remaining: UInt64 = 0
+
+        public init(policy: ArchiveImportPolicy, unit: UInt64, requiredBytes: UInt64,
+                    availableCapacity: @escaping () -> Int64?) throws {
+            self.policy = policy
+            self.unit = unit
+            capacity = availableCapacity
+            try refresh(for: requiredBytes)
+        }
+
+        private mutating func refresh(for bytes: UInt64) throws {
+            let surplus = try policy.checkedSurplus(for: bytes, available: capacity())
+            remaining = min(Self.sliceBytes, surplus ?? Self.sliceBytes)
+        }
+
+        private mutating func charge(_ bytes: UInt64) throws {
+            if bytes > remaining { try refresh(for: bytes) }
+            guard bytes <= remaining else { throw ArchiveAdmissionError.limit("allocation size") }
+            remaining -= bytes
+        }
+
+        public mutating func chargeNode() throws { try charge(unit) }
+
+        public mutating func chargeData(_ count: UInt64, at offset: UInt64) throws {
+            let partial = offset % unit
+            let prepaid = partial == 0 ? 0 : unit - partial
+            if count > prepaid { try charge(allocatedBytes(count - prepaid, unit: unit)) }
+        }
+
+        public func verifyReserve() throws {
+            try policy.requireSpace(0, available: capacity())
         }
     }
 

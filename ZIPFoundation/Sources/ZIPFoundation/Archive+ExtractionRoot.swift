@@ -26,22 +26,28 @@ extension Archive {
         var declaredBytes: UInt64 = 0
         let unit = ArchiveImportPolicy.allocationUnit(at: directory)
         let capacity = availableCapacity ?? { ArchiveImportPolicy.availableBytes(at: directory) }
-        func space(_ bytes: UInt64) throws { try policy?.requireSpace(bytes, available: capacity()) }
+        var budget: ArchiveImportPolicy.SpaceBudget?
         guard limits.entries >= 0, totalNumberOfEntriesInCentralDirectory <= UInt64(limits.entries) else {
             throw ArchiveAdmissionError.limit("entry count")
         }
         func name(_ entry: Entry) throws -> [Data] {
             try Self.memberComponents(pathEncoding.map { entry.path(using: $0) } ?? entry.path)
         }
-        func visit(_ body: (Entry) throws -> Void) throws {
-            try forEachEntry(includingEncrypted: password != nil) { entry in
+        func visit(_ entries: [Entry]? = nil, _ body: (Entry) throws -> Void) throws {
+            func checked(_ entry: Entry) throws {
                 if password != nil { try entry.validatePasswordExtraction() }
                 try body(entry)
             }
+            if let entries { try entries.forEach(checked) }
+            else { try forEachEntry(includingEncrypted: password != nil, checked) }
         }
+        var entries: [Entry]? = []
         do {
             struct Edge: Hashable { let parent: Int; let component: Data }
             var prefixes = [Edge: Int](), explicit = Set<Int>(), nameBytes = 0, allocation: UInt64 = 0
+            let metadataLimit: UInt64 = 8 << 20
+            // Central records cover names, extras and comments; local headers retain separate copies.
+            var retained = sizeOfCentralDirectory
             try visit { entry in
                 try checkpoint?()
                 let path = pathEncoding.map { entry.path(using: $0) } ?? entry.path
@@ -75,26 +81,37 @@ extension Archive {
                 let (next, exceeds) = allocation.addingReportingOverflow(rounded)
                 guard !exceeds else { throw ArchiveError.invalidEntrySize }
                 allocation = next
+                if entries != nil {
+                    let local = entry.localFileHeader
+                    retained += UInt64(MemoryLayout<Entry>.stride) + UInt64(local.fileNameLength) + UInt64(local.extraFieldLength)
+                    if retained <= metadataLimit { entries?.append(entry) }
+                    else { entries = nil }
+                }
             }
-            try space(ArchiveImportPolicy.allocatedBytes(allocation, nodes: UInt64(prefixes.count), unit: unit))
+            let required = try ArchiveImportPolicy.allocatedBytes(allocation, nodes: UInt64(prefixes.count), unit: unit)
+            budget = try policy.map {
+                try ArchiveImportPolicy.SpaceBudget(policy: $0, unit: unit, requiredBytes: required, availableCapacity: capacity)
+            }
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let root = try ExtractionRoot(directory, limits: limits, checkNodeSpace: { try space(unit) })
+        let root = try ExtractionRoot(directory, limits: limits, checkNodeSpace: { try budget?.chargeNode() })
+        let slice = ArchiveImportPolicy.SpaceBudget.sliceBytes / unit * unit
+        let chunkSize = policy == nil ? bufferSize : Swift.min(bufferSize, Int(slice))
         progress?.totalUnitCount = total
         didPreflight?()
         var remainingBytes = declaredBytes
-        try visit { entry in
+        try visit(entries) { entry in
             let child = progress.map { parent in
                 let child = makeProgressForReading(entry)
                 parent.addChild(child, withPendingUnitCount: child.totalUnitCount)
                 return child
             }
             var remainingEntry = entry.uncompressedSize
-            let checksum = try root.write(entry, parts: name(entry), archive: self, bufferSize: bufferSize,
+            let checksum = try root.write(entry, parts: name(entry), archive: self, bufferSize: chunkSize,
                 skipCRC32: skipCRC32, useZlib: useZlib, allowExternal: allowUncontainedSymlinks, progress: child, checkpoint: checkpoint,
                 password: password) { count in
                     guard UInt64(count) <= remainingEntry, UInt64(count) <= remainingBytes else { throw ArchiveError.invalidEntrySize }
-                    try space(ArchiveImportPolicy.allocatedBytes(UInt64(count), unit: unit))
+                    try budget?.chargeData(UInt64(count), at: entry.uncompressedSize - remainingEntry)
                     remainingEntry -= UInt64(count)
                     remainingBytes -= UInt64(count)
                 }
@@ -104,6 +121,7 @@ extension Archive {
         }
         guard remainingBytes == 0 else { throw ArchiveError.invalidEntrySize }
         try root.validateLinks(allowExternal: allowUncontainedSymlinks)
+        try budget?.verifyReserve()
     }
 
     /// Links must still resolve when this directory alone moves to another parent.
@@ -139,6 +157,8 @@ final class ExtractionRoot {
     private var spellings: [[Data]]
     private var directoryClaims = Set<Identity>()
     private var createdDirectories = Set<Identity>()
+    private static let cachedDepth = 8
+    private var directoryCache = [Int: (identity: Identity, directory: Directory)]()
     private var links: [[Data]] = []
 
     private let limits: ArchiveMetadataLimits
@@ -256,6 +276,9 @@ final class ExtractionRoot {
                         dir = try Directory(directory.withFileDescriptor { openat($0, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) })
                         guard dir!.withFileDescriptor({ fstat($0, &info) }) == 0 else { throw POSIXError(errno, path: name) }
                         createdDirectories.insert(Identity(info))
+                        if location.names.count < Self.cachedDepth {
+                            directoryCache[location.names.count] = (Identity(info), dir!)
+                        }
                     }
                 } else if info.st_mode & S_IFMT == S_IFLNK {
                     var bytes = [UInt8](repeating: 0, count: Int(PATH_MAX) + 1)
@@ -265,7 +288,18 @@ final class ExtractionRoot {
                     guard count > 0, count < bytes.count else { throw Archive.ArchiveError.invalidEntryPath }
                     text = Data(bytes.prefix(count))
                 } else if info.st_mode & S_IFMT == S_IFDIR {
-                    dir = try Directory(directory.withFileDescriptor { openat($0, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) })
+                    let depth = location.names.count
+                    if let cached = directoryCache[depth], cached.identity == Identity(info) {
+                        dir = cached.directory
+                    } else {
+                        dir = try Directory(directory.withFileDescriptor { openat($0, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) })
+                        if !relocatable, depth < Self.cachedDepth {
+                            var opened = stat()
+                            guard dir!.withFileDescriptor({ fstat($0, &opened) }) == 0 else { throw POSIXError(errno, path: name) }
+                            guard Identity(opened) == Identity(info) else { throw Archive.ArchiveError.invalidEntryPath }
+                            directoryCache[depth] = (Identity(opened), dir!)
+                        }
+                    }
                 } else if directories || !pending.isEmpty { throw POSIXError(ENOTDIR, path: name) }
             }
             if let text {
@@ -310,8 +344,11 @@ final class ExtractionRoot {
         }
         let leaf = String(decoding: last, as: UTF8.self), parents = Array(parts.dropLast())
         func parent(_ create: Bool = false) throws -> Location {
-            if create { _ = try walk(parents, directories: true) }
-            let location = try walk(parents, directories: true, create: create)
+            var location = try walk(parents, directories: true)
+            if create && location.directory == nil {
+                location.dirs.removeAll()
+                location = try walk(parents, directories: true, create: true)
+            }
             guard location.directory != nil else { throw Archive.ArchiveError.invalidEntryPath }
             guard location.names.count < limits.components,
                   location.names.reduce(last.count, { $0 + $1.count + 1 }) <= limits.pathBytes else { throw ArchiveAdmissionError.limit("resolved path") }

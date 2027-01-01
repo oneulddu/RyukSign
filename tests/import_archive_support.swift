@@ -255,6 +255,17 @@ struct UINotificationFeedbackGenerator {enum Kind {case error};func notification
 		precondition(rejectedStage != nil && !fm.fileExists(atPath: rejectedStage!.path) && Storage.shared.published == 0)
 		precondition(try! fm.contentsOfDirectory(atPath: root.appendingPathComponent("library").path).isEmpty)
 	}
+	let partial = output.appendingPathComponent("Payload/Test.app/file")
+	do {
+		try ArchiveExtraction.unzip(root.appendingPathComponent("capacity.ipa"), to: output, bufferSize: 256 * 1024,
+									useZlib: true, policy: .remoteCLI, availableCapacity: {
+			fm.fileExists(atPath: partial.path) ? nil : .max
+		})
+		preconditionFailure("lost capacity during remote import")
+	} catch ArchiveAdmissionError.capacityUnavailable {}
+	let written = try partial.resourceValues(forKeys: [.fileSizeKey]).fileSize!
+	precondition(written <= 64 << 20, "wrote beyond the capacity check interval")
+	try fm.removeItem(at: output)
 	let big = try Archive(url: root.appendingPathComponent("zip64-admission.zip"), accessMode: .read)
 	enum Preflight: Error { case done }
 	for policy in [ArchiveImportPolicy.remoteCLI, .userImport] {

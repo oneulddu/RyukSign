@@ -69,12 +69,12 @@ final class AppFileHandler: NSObject, @unchecked Sendable {
 			guard let size, size >= 0 else { throw CocoaError(.fileReadUnknown) }
 			try policy.checkCompressed(UInt64(size))
 			let unit = ArchiveImportPolicy.allocationUnit(at: _uniqueWorkDir)
-			func requireSpace(_ bytes: Int, newNodes: UInt64 = 0) throws {
-				try policy.requireSpace(ArchiveImportPolicy.allocatedBytes(UInt64(bytes), nodes: newNodes, unit: unit),
-										available: _fileManager.availableImportantCapacity(at: _uniqueWorkDir))
+			let required = try ArchiveImportPolicy.allocatedBytes(UInt64(size), nodes: 1, unit: unit)
+			var budget = try ArchiveImportPolicy.SpaceBudget(policy: policy, unit: unit, requiredBytes: required) {
+				self._fileManager.availableImportantCapacity(at: self._uniqueWorkDir)
 			}
-			try requireSpace(size, newNodes: 1)
 			if policy == .remoteCLI {
+				try budget.chargeNode()
 				try Data().write(to: destinationURL, options: .withoutOverwriting)
 				let source = try FileHandle(forReadingFrom: _ipa)
 				defer { try? source.close() }
@@ -82,12 +82,13 @@ final class AppFileHandler: NSObject, @unchecked Sendable {
 				var remaining = size
 				while let chunk = try source.read(upToCount: Self.extractionBufferSize), !chunk.isEmpty {
 					guard chunk.count <= remaining else { throw CocoaError(.fileReadCorruptFile) }
-					try requireSpace(chunk.count)
+					try budget.chargeData(UInt64(chunk.count), at: UInt64(size - remaining))
 					try output.write(contentsOf: chunk)
 					remaining -= chunk.count
 				}
 				try output.close()
 				guard remaining == 0 else { throw CocoaError(.fileReadCorruptFile) }
+				try budget.verifyReserve()
 			} else {
 				try _fileManager.copyItem(at: _ipa, to: destinationURL)
 			}
